@@ -108,6 +108,8 @@ export default function Step4TicketPrint({
           body: JSON.stringify({
             ...booking,
             trainName: trainObj.name,
+            trainDep: trainObj.dep,
+            trainArr: trainObj.arr,
             distanceKm,
           }),
         });

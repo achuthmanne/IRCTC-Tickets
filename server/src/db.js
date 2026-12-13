@@ -61,6 +61,15 @@ db.exec(`
     scanned_at TEXT NOT NULL,
     synced_at TEXT NOT NULL
   );
+
+  CREATE INDEX IF NOT EXISTS idx_scan_events_ticket ON scan_events(ticket_id);
+
+  CREATE TABLE IF NOT EXISTS train_delays (
+    train_number TEXT PRIMARY KEY,
+    delay_minutes INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 // Safe migrations for existing SQLite files

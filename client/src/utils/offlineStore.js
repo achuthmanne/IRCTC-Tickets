@@ -102,6 +102,7 @@ export async function syncManifestFromServer(trainNumber = 'ALL') {
   await db.put('meta', new Date().toISOString(), 'lastSyncedAt');
   await db.put('manifest', data.cancelledIds || [], 'cancelledIds');
   await db.put('manifest', mergedChecked, 'checkedInMap');
+  await db.put('manifest', data.trainDelays || {}, 'trainDelays');
   await db.put('manifest', data.ticketsById || {}, 'ticketsById');
   await db.put('manifest', data.tickets || [], 'tickets');
 
@@ -139,6 +140,43 @@ export async function getCachedManifestTickets() {
   return Array.isArray(tickets) ? tickets : [];
 }
 
+async function appendOfflineTimeline(db, ticketsById, parsedTicket, eventData, ticketPatch = {}) {
+  const existing = parsedTicket.scanTimeline || [];
+  const replaceTopDuplicate =
+    existing[0]?.tte_id === eventData.tteId && existing[0]?.verdict === 'DUPLICATE';
+  const priorTimeline = replaceTopDuplicate ? existing.slice(1) : existing;
+
+  const newEntry = {
+    id: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    ticket_id: parsedTicket.id,
+    tte_id: eventData.tteId,
+    coach: eventData.coach,
+    mode: 'OFFLINE',
+    verdict: eventData.verdict,
+    notes: eventData.notes,
+    scanned_at: eventData.scannedAt,
+  };
+  const savedTicket = {
+    ...parsedTicket,
+    ...ticketPatch,
+    scanTimeline: [newEntry, ...priorTimeline],
+  };
+  if (ticketsById && parsedTicket.id) {
+    ticketsById[parsedTicket.id] = savedTicket;
+    await db.put('manifest', ticketsById, 'ticketsById');
+  }
+  return {
+    ...savedTicket,
+    scanTimeline: priorTimeline,
+  };
+}
+
+function getIstDateString(dateLike) {
+  const d = new Date(dateLike);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
 export async function verifyOffline({
   qrString,
   manualTicketId,
@@ -149,13 +187,19 @@ export async function verifyOffline({
   passengerIndices = null,
 }) {
   const db = await getDb();
-  const [publicKeyHex, cancelledIds = [], checkedInMap = {}, ticketsById = {}] =
-    await Promise.all([
-      db.get('meta', 'publicKeyHex'),
-      db.get('manifest', 'cancelledIds'),
-      db.get('manifest', 'checkedInMap'),
-      db.get('manifest', 'ticketsById'),
-    ]);
+  const [
+    publicKeyHex,
+    cancelledIds = [],
+    checkedInMap = {},
+    ticketsById = {},
+    trainDelays = {},
+  ] = await Promise.all([
+    db.get('meta', 'publicKeyHex'),
+    db.get('manifest', 'cancelledIds'),
+    db.get('manifest', 'checkedInMap'),
+    db.get('manifest', 'ticketsById'),
+    db.get('manifest', 'trainDelays'),
+  ]);
 
   const nowIso = new Date().toISOString();
   let ticketId = String(manualTicketId || '').trim().toUpperCase();
@@ -308,7 +352,50 @@ export async function verifyOffline({
     };
   }
 
-  if (new Date(parsedTicket.expires_at).getTime() < Date.now()) {
+  const scannedIstDate = getIstDateString(nowIso);
+  const enforcesJourneyDate =
+    parsedTicket.ticket_type === 'RESERVED' ||
+    parsedTicket.ticket_type === 'SEASON' ||
+    (parsedTicket.ticket_type === 'GENERAL' &&
+      Number(parsedTicket.distance_km || 0) >= 200);
+
+  if (
+    enforcesJourneyDate &&
+    parsedTicket.journey_date &&
+    parsedTicket.journey_date > scannedIstDate
+  ) {
+    await db.add('outbox', {
+      ticketId,
+      qrString: qrString || null,
+      tteId,
+      coach,
+      dutyTrainNumber,
+      mode: 'OFFLINE_SYNC',
+      scannedAt: nowIso,
+      recheckConfirmed: false,
+    });
+    return {
+      verdict: 'NOT_YET_VALID',
+      reason: `Future Journey Date (${parsedTicket.journey_date}) — not valid for travel today (${scannedIstDate}).`,
+      ticketId,
+      ticket: parsedTicket,
+      offline: true,
+    };
+  }
+
+  const delayMinutes =
+    parsedTicket.ticket_type === 'RESERVED' && parsedTicket.train_number
+      ? Number(trainDelays?.[parsedTicket.train_number]?.delayMinutes || 0)
+      : 0;
+  const baseExpiryMs = new Date(parsedTicket.expires_at).getTime();
+  const effectiveExpiryMs = baseExpiryMs + delayMinutes * 60 * 1000;
+  const nowMs = Date.now();
+  const delayExtendedMins =
+    delayMinutes > 0 && baseExpiryMs < nowMs && effectiveExpiryMs >= nowMs
+      ? delayMinutes
+      : 0;
+
+  if (effectiveExpiryMs < nowMs) {
     await db.add('outbox', {
       ticketId,
       qrString: qrString || null,
@@ -321,7 +408,10 @@ export async function verifyOffline({
     });
     return {
       verdict: 'EXPIRED',
-      reason: `Ticket validity expired at ${parsedTicket.expires_at}.`,
+      reason:
+        delayMinutes > 0
+          ? `Validity expired even after +${delayMinutes} min NTES train delay extension.`
+          : `Ticket validity expired at ${parsedTicket.expires_at}.`,
       ticketId,
       ticket: parsedTicket,
       offline: true,
@@ -433,16 +523,41 @@ export async function verifyOffline({
           scannedAt: nowIso,
           recheckConfirmed: false,
         });
+        const nextState =
+          prevCheck?.checkedInCoach !== coach || prevCheck?.checkedInBy !== tteId
+            ? 'CONFLICT'
+            : parsedTicket.state;
+        const updatedTicket = await appendOfflineTimeline(
+          db,
+          ticketsById,
+          parsedTicket,
+          {
+            tteId,
+            coach,
+            verdict: 'DUPLICATE',
+            notes: `Re-scanned offline in Coach ${coach} by ${tteId}`,
+            scannedAt: nowIso,
+          },
+          { paxCheckins, state: nextState }
+        );
         return {
           verdict: 'DUPLICATE',
-          reason: `All ${paxCount}/${paxCount} passengers already checked in offline/synced (Coach ${prevCheck?.checkedInCoach || coach} by ${prevCheck?.checkedInBy || tteId}).`,
+          reason: `All ${paxCount}/${paxCount} passengers already checked in — see Inspection Timeline below.`,
           ticketId,
-          ticket: { ...parsedTicket, paxCheckins },
+          ticket: updatedTicket,
           offline: true,
         };
       }
 
       if (boardedCount >= paxCount && recheckConfirmed) {
+        checkedInMap[ticketId] = {
+          state: 'CHECKED_IN',
+          checkedInAt: nowIso,
+          checkedInBy: tteId,
+          checkedInCoach: coach,
+          paxCheckins,
+        };
+        await db.put('manifest', checkedInMap, 'checkedInMap');
         await db.add('outbox', {
           ticketId,
           qrString: qrString || null,
@@ -453,11 +568,30 @@ export async function verifyOffline({
           scannedAt: nowIso,
           recheckConfirmed: true,
         });
+        const updatedTicket = await appendOfflineTimeline(
+          db,
+          ticketsById,
+          parsedTicket,
+          {
+            tteId,
+            coach,
+            verdict: 'VALID',
+            notes: `Multi-pax shift re-check confirmed by ${tteId} (${coach})`,
+            scannedAt: nowIso,
+          },
+          {
+            paxCheckins,
+            state: 'CHECKED_IN',
+            checked_in_at: nowIso,
+            checked_in_by: tteId,
+            checked_in_coach: coach,
+          }
+        );
         return {
           verdict: 'VALID',
           reason: `Offline Shift Re-Check confirmed for all ${paxCount} passengers.`,
           ticketId,
-          ticket: { ...parsedTicket, paxCheckins },
+          ticket: updatedTicket,
           offline: true,
         };
       }
@@ -532,11 +666,30 @@ export async function verifyOffline({
       scannedAt: nowIso,
       recheckConfirmed: false,
     });
+    const updatedTicket = await appendOfflineTimeline(
+      db,
+      ticketsById,
+      parsedTicket,
+      {
+        tteId,
+        coach,
+        verdict: 'VALID',
+        notes: `Boarded ${passengerIndices.length} pax (${nextBoarded}/${paxCount} total) in Coach ${coach}`,
+        scannedAt: nowIso,
+      },
+      {
+        state: nextState,
+        paxCheckins,
+        checked_in_at: nowIso,
+        checked_in_by: tteId,
+        checked_in_coach: coach,
+      }
+    );
     return {
       verdict: 'VALID',
       reason: `Offline attendance recorded: ${nextBoarded}/${paxCount} passenger(s) boarded (Coach ${coach}).`,
       ticketId,
-      ticket: { ...parsedTicket, state: nextState, paxCheckins },
+      ticket: updatedTicket,
       offline: true,
     };
   }
@@ -552,17 +705,41 @@ export async function verifyOffline({
         scannedAt: nowIso,
         recheckConfirmed: true,
       });
+      const updatedTicket = await appendOfflineTimeline(
+        db,
+        ticketsById,
+        parsedTicket,
+        {
+          tteId,
+          coach,
+          verdict: 'VALID',
+          notes: `Unlimited-trip Season Pass check by ${tteId} (${coach})`,
+          scannedAt: nowIso,
+        },
+        {
+          checked_in_at: nowIso,
+          checked_in_by: tteId,
+          checked_in_coach: coach,
+        }
+      );
       return {
         verdict: 'VALID',
         reason:
           'Offline Verified: Active Season Pass (Unlimited Trips) — check holder original Govt ID.',
         ticketId,
-        ticket: parsedTicket,
+        ticket: updatedTicket,
         offline: true,
       };
     }
 
     if (recheckConfirmed) {
+      checkedInMap[ticketId] = {
+        state: 'CHECKED_IN',
+        checkedInAt: nowIso,
+        checkedInBy: tteId,
+        checkedInCoach: coach,
+      };
+      await db.put('manifest', checkedInMap, 'checkedInMap');
       await db.add('outbox', {
         ticketId,
         qrString: qrString || null,
@@ -572,11 +749,29 @@ export async function verifyOffline({
         scannedAt: nowIso,
         recheckConfirmed: true,
       });
+      const updatedTicket = await appendOfflineTimeline(
+        db,
+        ticketsById,
+        parsedTicket,
+        {
+          tteId,
+          coach,
+          verdict: 'VALID',
+          notes: `Shift re-check confirmed by ${tteId} in Coach ${coach}`,
+          scannedAt: nowIso,
+        },
+        {
+          state: 'CHECKED_IN',
+          checked_in_at: nowIso,
+          checked_in_by: tteId,
+          checked_in_coach: coach,
+        }
+      );
       return {
         verdict: 'VALID',
         reason: `Offline Shift Re-Check confirmed (previous check by ${prevCheck.checkedInBy} in ${prevCheck.checkedInCoach}).`,
         ticketId,
-        ticket: parsedTicket,
+        ticket: updatedTicket,
         offline: true,
       };
     }
@@ -590,11 +785,28 @@ export async function verifyOffline({
       scannedAt: nowIso,
       recheckConfirmed: false,
     });
+    const nextState =
+      prevCheck.checkedInCoach !== coach || prevCheck.checkedInBy !== tteId
+        ? 'CONFLICT'
+        : parsedTicket.state;
+    const updatedTicket = await appendOfflineTimeline(
+      db,
+      ticketsById,
+      parsedTicket,
+      {
+        tteId,
+        coach,
+        verdict: 'DUPLICATE',
+        notes: `Re-scanned offline in Coach ${coach} by ${tteId}`,
+        scannedAt: nowIso,
+      },
+      { state: nextState }
+    );
     return {
       verdict: 'DUPLICATE',
-      reason: `Already verified in Coach ${prevCheck.checkedInCoach} by ${prevCheck.checkedInBy} at ${prevCheck.checkedInAt}.`,
+      reason: 'Ticket already checked in — review Inspection Timeline below.',
       ticketId,
-      ticket: parsedTicket,
+      ticket: updatedTicket,
       previousCheckIn: prevCheck,
       offline: true,
     };
@@ -619,12 +831,36 @@ export async function verifyOffline({
     recheckConfirmed: false,
   });
 
+  const updatedTicket = await appendOfflineTimeline(
+    db,
+    ticketsById,
+    parsedTicket,
+    {
+      tteId,
+      coach,
+      verdict: 'VALID',
+      notes: qrString
+        ? `Offline QR verified in Coach ${coach}`
+        : `Offline Manual ID verified in Coach ${coach}`,
+      scannedAt: nowIso,
+    },
+    {
+      state: 'CHECKED_IN',
+      checked_in_at: nowIso,
+      checked_in_by: tteId,
+      checked_in_coach: coach,
+    }
+  );
+
   return {
     verdict: 'VALID',
+    delayExtendedMins,
     reason:
-      'Offline Ed25519 signature verified! Queued in IndexedDB outbox for central sync.',
+      delayExtendedMins > 0
+        ? `Offline Verified (within +${delayExtendedMins} min NTES train delay extension).`
+        : 'Offline Ed25519 signature verified! Queued in IndexedDB outbox for central sync.',
     ticketId,
-    ticket: { ...parsedTicket, state: 'CHECKED_IN' },
+    ticket: updatedTicket,
     offline: true,
   };
 }

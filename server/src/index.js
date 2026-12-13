@@ -141,6 +141,33 @@ function computeAllotment(booking) {
   };
 }
 
+const TRAIN_SCHEDULES = {
+  '12728': { dep: '17:15', arr: '22:40' },
+  '20701': { dep: '06:00', arr: '10:35' },
+  '12760': { dep: '18:30', arr: '00:15' },
+  '12704': { dep: '15:55', arr: '21:10' },
+  '17016': { dep: '16:50', arr: '23:20' },
+};
+
+function getIstDateString(dateLike) {
+  const d = new Date(dateLike);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+function getTrainDelayMap() {
+  const rows = db.prepare('SELECT * FROM train_delays').all();
+  const out = {};
+  for (const r of rows) {
+    out[r.train_number] = {
+      delayMinutes: Number(r.delay_minutes || 0),
+      reason: r.reason || '',
+      updatedAt: r.updated_at,
+    };
+  }
+  return out;
+}
+
 function computeExpiryIso(booking, issuedDate) {
   if (booking.ticketType === 'PLATFORM') {
     return new Date(issuedDate.getTime() + 2 * 60 * 60 * 1000).toISOString();
@@ -151,7 +178,7 @@ function computeExpiryIso(booking, issuedDate) {
       return new Date(issuedDate.getTime() + 3 * 60 * 60 * 1000).toISOString();
     }
     const end = new Date(`${booking.journeyDate}T23:59:59+05:30`);
-    end.setDate(end.getDate() + 1);
+    end.setTime(end.getTime() + 2 * 60 * 60 * 1000);
     return end.toISOString();
   }
   if (booking.ticketType === 'SEASON') {
@@ -160,9 +187,37 @@ function computeExpiryIso(booking, issuedDate) {
     end.setDate(end.getDate() + days);
     return end.toISOString();
   }
+
+  const sched = TRAIN_SCHEDULES[booking.trainNumber] || {
+    dep: booking.trainDep || '06:00',
+    arr: booking.trainArr || '23:30',
+  };
+  const dep = booking.trainDep || sched.dep;
+  const arr = booking.trainArr || sched.arr;
+  const arrDate = new Date(`${booking.journeyDate}T${arr}:00+05:30`);
+  if (!Number.isNaN(arrDate.getTime())) {
+    if (arr < dep) {
+      arrDate.setDate(arrDate.getDate() + 1);
+    }
+    // Add 2-hour station exit buffer after scheduled train arrival
+    arrDate.setTime(arrDate.getTime() + 2 * 60 * 60 * 1000);
+    return arrDate.toISOString();
+  }
+
   const end = new Date(`${booking.journeyDate}T23:59:59+05:30`);
-  end.setDate(end.getDate() + 1);
+  end.setTime(end.getTime() + 2 * 60 * 60 * 1000);
   return end.toISOString();
+}
+
+function getTicketTimeline(ticketId) {
+  return db
+    .prepare(
+      `SELECT id, ticket_id, tte_id, coach, mode, verdict, notes, scanned_at
+       FROM scan_events
+       WHERE ticket_id = ?
+       ORDER BY id DESC`
+    )
+    .all(ticketId);
 }
 
 function formatRowTicket(row) {
@@ -172,6 +227,7 @@ function formatRowTicket(row) {
     passengers: JSON.parse(row.passengers_json),
     allotment: JSON.parse(row.allotment_json),
     paxCheckins: JSON.parse(row.pax_checkins_json || '{}'),
+    scanTimeline: getTicketTimeline(row.id),
   };
 }
 
@@ -625,10 +681,63 @@ app.get('/api/tte/manifest', (req, res) => {
     serverTime: new Date().toISOString(),
     cancelledIds,
     checkedInMap,
+    trainDelays: getTrainDelayMap(),
     tickets: rows.map(formatRowTicket),
     ticketsById,
   });
 });
+
+app.post('/api/trains/delay', (req, res) => {
+  const trainNumber = String(req.body?.trainNumber || '').trim();
+  const delayMinutes = Math.max(0, Math.min(1440, Number(req.body?.delayMinutes || 0)));
+  const reason = String(req.body?.reason || '').trim() || (delayMinutes > 0 ? 'NTES Late Running' : 'On Time');
+  if (!trainNumber) {
+    return res.status(400).json({ error: 'trainNumber is required' });
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO train_delays (train_number, delay_minutes, reason, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(train_number) DO UPDATE SET
+       delay_minutes = excluded.delay_minutes,
+       reason = excluded.reason,
+       updated_at = excluded.updated_at`
+  ).run(trainNumber, delayMinutes, reason, now);
+
+  res.json({ ok: true, trainDelays: getTrainDelayMap() });
+});
+
+function recordTteScanEvent({
+  ticketId,
+  tteId,
+  coach,
+  mode,
+  verdict,
+  notes,
+  scannedAt,
+  now,
+}) {
+  const latest = db
+    .prepare(
+      'SELECT id, tte_id, verdict FROM scan_events WHERE ticket_id = ? ORDER BY id DESC LIMIT 1'
+    )
+    .get(ticketId);
+
+  // Replace a TTE's pending DUPLICATE row with their final check outcome (1 final row per TTE visit)
+  if (latest && latest.tte_id === tteId && latest.verdict === 'DUPLICATE') {
+    db.prepare(
+      `UPDATE scan_events
+       SET coach = ?, mode = ?, verdict = ?, notes = ?, scanned_at = ?, synced_at = ?
+       WHERE id = ?`
+    ).run(coach, mode, verdict, notes, scannedAt, now, latest.id);
+    return;
+  }
+
+  db.prepare(
+    `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(ticketId, tteId, coach, mode, verdict, notes, scannedAt, now);
+}
 
 function processSingleVerification(evt) {
   const now = new Date().toISOString();
@@ -703,24 +812,27 @@ function processSingleVerification(evt) {
   }
 
   const ticket = formatRowTicket(row);
+  const rawPrior = ticket.scanTimeline || [];
+  const priorTimeline =
+    rawPrior[0]?.tte_id === tteId && rawPrior[0]?.verdict === 'DUPLICATE'
+      ? rawPrior.slice(1)
+      : rawPrior;
 
   if (row.state === 'CANCELLED') {
     const isWlAutoCancelled =
       ticket.allotment?.[0]?.currentStatus === 'CAN/WL';
-    db.prepare(
-      `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-       VALUES (?, ?, ?, ?, 'CANCELLED', ?, ?, ?)`
-    ).run(
+    recordTteScanEvent({
       ticketId,
       tteId,
       coach,
       mode,
-      isWlAutoCancelled
+      verdict: 'CANCELLED',
+      notes: isWlAutoCancelled
         ? 'Chart prepared: Waitlisted E-Ticket auto-cancelled/refunded'
         : 'Attempted travel on cancelled/refunded ticket',
       scannedAt,
-      now
-    );
+      now,
+    });
 
     return {
       verdict: 'CANCELLED',
@@ -728,66 +840,115 @@ function processSingleVerification(evt) {
         ? 'Chart Prepared — Online Waitlist E-Ticket stayed WL and was automatically cancelled & refunded. Boarding NOT allowed.'
         : `Ticket was cancelled on ${row.cancelled_at}. Refunded ticket cannot be used.`,
       ticketId,
-      ticket,
+      ticket: { ...ticket, scanTimeline: priorTimeline },
     };
   }
 
-  if (new Date(row.expires_at).getTime() < new Date(scannedAt).getTime()) {
-    db.prepare(
-      `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-       VALUES (?, ?, ?, ?, 'EXPIRED', 'Ticket validity window expired', ?, ?)`
-    ).run(ticketId, tteId, coach, mode, scannedAt, now);
+  const scannedIstDate = getIstDateString(scannedAt);
+  const enforcesJourneyDate =
+    row.ticket_type === 'RESERVED' ||
+    row.ticket_type === 'SEASON' ||
+    (row.ticket_type === 'GENERAL' && Number(row.distance_km) >= 200);
+
+  if (enforcesJourneyDate && row.journey_date && row.journey_date > scannedIstDate) {
+    recordTteScanEvent({
+      ticketId,
+      tteId,
+      coach,
+      mode,
+      verdict: 'NOT_YET_VALID',
+      notes: `Early scan: booked for ${row.journey_date}, scanned on ${scannedIstDate}`,
+      scannedAt,
+      now,
+    });
+
+    return {
+      verdict: 'NOT_YET_VALID',
+      reason: `Future Journey Date (${row.journey_date}) — not valid for travel today (${scannedIstDate}).`,
+      ticketId,
+      ticket: { ...ticket, scanTimeline: priorTimeline },
+    };
+  }
+
+  const delayRow =
+    row.ticket_type === 'RESERVED' && row.train_number
+      ? db
+          .prepare('SELECT * FROM train_delays WHERE train_number = ?')
+          .get(row.train_number)
+      : null;
+  const delayMinutes = Number(delayRow?.delay_minutes || 0);
+  const baseExpiryMs = new Date(row.expires_at).getTime();
+  const effectiveExpiryMs = baseExpiryMs + delayMinutes * 60 * 1000;
+  const scannedMs = new Date(scannedAt).getTime();
+  const delayExtendedMins =
+    delayMinutes > 0 && baseExpiryMs < scannedMs && effectiveExpiryMs >= scannedMs
+      ? delayMinutes
+      : 0;
+
+  if (effectiveExpiryMs < scannedMs) {
+    recordTteScanEvent({
+      ticketId,
+      tteId,
+      coach,
+      mode,
+      verdict: 'EXPIRED',
+      notes:
+        delayMinutes > 0
+          ? `Journey validity expired even after +${delayMinutes}m NTES train delay`
+          : 'Ticket journey validity window expired',
+      scannedAt,
+      now,
+    });
 
     return {
       verdict: 'EXPIRED',
-      reason: `Validity expired at ${row.expires_at}.`,
+      reason:
+        delayMinutes > 0
+          ? `Validity expired even after +${delayMinutes} min NTES train delay extension.`
+          : `Validity expired at ${row.expires_at}.`,
       ticketId,
-      ticket,
+      ticket: { ...ticket, scanTimeline: priorTimeline },
     };
   }
 
   if (dutyTrainNumber !== 'ALL') {
     if (row.ticket_type === 'RESERVED' && row.train_number !== dutyTrainNumber) {
-      db.prepare(
-        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-         VALUES (?, ?, ?, ?, 'WRONG_TRAIN', ?, ?, ?)`
-      ).run(
+      recordTteScanEvent({
         ticketId,
         tteId,
         coach,
         mode,
-        `Ticket is for Train ${row.train_number}, scanned on Train ${dutyTrainNumber}`,
+        verdict: 'WRONG_TRAIN',
+        notes: `Ticket is for Train ${row.train_number}, scanned on Train ${dutyTrainNumber}`,
         scannedAt,
-        now
-      );
+        now,
+      });
 
       return {
         verdict: 'WRONG_TRAIN',
         reason: `Wrong Train! Ticket is booked for Train ${row.train_number} (${row.train_name}), but TTE is on duty on Train ${dutyTrainNumber}.`,
         ticketId,
-        ticket,
+        ticket: { ...ticket, scanTimeline: priorTimeline },
       };
     }
 
     if (row.ticket_type === 'PLATFORM') {
-      db.prepare(
-        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-         VALUES (?, ?, ?, ?, 'WRONG_TRAIN', ?, ?, ?)`
-      ).run(
+      recordTteScanEvent({
         ticketId,
         tteId,
         coach,
         mode,
-        `Platform ticket scanned onboard Train ${dutyTrainNumber}`,
+        verdict: 'WRONG_TRAIN',
+        notes: `Platform ticket scanned onboard Train ${dutyTrainNumber}`,
         scannedAt,
-        now
-      );
+        now,
+      });
 
       return {
         verdict: 'WRONG_TRAIN',
         reason: `Platform Ticket is valid only on station platforms, not onboard Train ${dutyTrainNumber}.`,
         ticketId,
-        ticket,
+        ticket: { ...ticket, scanTimeline: priorTimeline },
       };
     }
   }
@@ -803,45 +964,41 @@ function processSingleVerification(evt) {
 
   if (isStillWaitlisted) {
     if (row.chart_state === 'CHART_PENDING') {
-      db.prepare(
-        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-         VALUES (?, ?, ?, ?, 'WAITLIST', ?, ?, ?)`
-      ).run(
+      recordTteScanEvent({
         ticketId,
         tteId,
         coach,
         mode,
-        `Waitlisted (${currStatus}) — Chart preparation pending`,
+        verdict: 'WAITLIST',
+        notes: `Waitlisted (${currStatus}) — Chart preparation pending`,
         scannedAt,
-        now
-      );
+        now,
+      });
 
       return {
         verdict: 'WAITLIST',
         reason: `Waitlisted (${currStatus}) — Chart not yet prepared. Coach & berth pending until final charting.`,
         ticketId,
-        ticket,
+        ticket: { ...ticket, scanTimeline: priorTimeline },
       };
     }
 
-    db.prepare(
-      `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-       VALUES (?, ?, ?, ?, 'WL_DENIED', ?, ?, ?)`
-    ).run(
+    recordTteScanEvent({
       ticketId,
       tteId,
       coach,
       mode,
-      `Counter PRS ${origStatus} stayed WL after charting — denied in Reserved Coach ${coach}`,
+      verdict: 'WL_DENIED',
+      notes: `Counter PRS ${origStatus} stayed WL after charting — denied in Reserved Coach ${coach}`,
       scannedAt,
-      now
-    );
+      now,
+    });
 
     return {
       verdict: 'WL_DENIED',
       reason: `Counter PRS stayed Waitlisted (${origStatus}) after Chart Preparation — NOT permitted in Reserved Coaches (move to General/Unreserved).`,
       ticketId,
-      ticket,
+      ticket: { ...ticket, scanTimeline: priorTimeline },
     };
   }
 
@@ -862,47 +1019,52 @@ function processSingleVerification(evt) {
             ticketId
           );
         }
-        db.prepare(
-          `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-           VALUES (?, ?, ?, ?, 'DUPLICATE', ?, ?, ?)`
-        ).run(
+        recordTteScanEvent({
           ticketId,
           tteId,
           coach,
           mode,
-          `All ${paxCount}/${paxCount} passengers already boarded (last by ${row.checked_in_by} in ${row.checked_in_coach})`,
+          verdict: 'DUPLICATE',
+          notes: `Re-scanned in Coach ${coach} by ${tteId} (${paxCount}/${paxCount} already boarded)`,
           scannedAt,
-          now
-        );
+          now,
+        });
         const updated = formatRowTicket(
           db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
         );
         return {
           verdict: 'DUPLICATE',
-          reason: `All ${paxCount}/${paxCount} passengers already checked in (last at Coach ${row.checked_in_coach} by ${row.checked_in_by}).`,
+          reason: `All ${paxCount}/${paxCount} passengers already checked in — review Previous TTE Checks below.`,
           ticketId,
-          ticket: updated,
+          ticket: { ...updated, scanTimeline: priorTimeline },
         };
       }
 
       if (boardedCount >= paxCount && recheckConfirmed) {
         db.prepare(
-          `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-           VALUES (?, ?, ?, ?, 'VALID', ?, ?, ?)`
-        ).run(
+          `UPDATE tickets
+           SET state = 'CHECKED_IN', checked_in_at = ?, checked_in_by = ?, checked_in_coach = ?
+           WHERE id = ?`
+        ).run(scannedAt, tteId, coach, ticketId);
+
+        recordTteScanEvent({
           ticketId,
           tteId,
           coach,
           mode,
-          `Multi-pax shift re-check confirmed by ${tteId} (${coach})`,
+          verdict: 'VALID',
+          notes: `Shift re-check confirmed by ${tteId} (${coach})`,
           scannedAt,
-          now
+          now,
+        });
+        const updated = formatRowTicket(
+          db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
         );
         return {
           verdict: 'VALID',
           reason: `Shift re-check confirmed for all ${paxCount} passengers.`,
           ticketId,
-          ticket,
+          ticket: { ...updated, scanTimeline: priorTimeline },
         };
       }
 
@@ -914,7 +1076,7 @@ function processSingleVerification(evt) {
             ? `Authentic ${paxCount}-passenger ticket! Mark present passengers below to record boarding attendance.`
             : `${boardedCount}/${paxCount} passenger(s) already boarded. Tick remaining passengers present in Coach ${coach}.`,
         ticketId,
-        ticket,
+        ticket: { ...ticket, scanTimeline: priorTimeline },
       };
     }
 
@@ -932,26 +1094,24 @@ function processSingleVerification(evt) {
           ticketId
         );
       }
-      db.prepare(
-        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-         VALUES (?, ?, ?, ?, 'DUPLICATE', ?, ?, ?)`
-      ).run(
+      recordTteScanEvent({
         ticketId,
         tteId,
         coach,
         mode,
-        `${paxName} already boarded in Coach ${prev.coach} by ${prev.tteId}`,
+        verdict: 'DUPLICATE',
+        notes: `${paxName} already boarded in Coach ${prev.coach} by ${prev.tteId}`,
         scannedAt,
-        now
-      );
+        now,
+      });
       const updated = formatRowTicket(
         db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
       );
       return {
         verdict: 'DUPLICATE',
-        reason: `Passenger ${paxName} was already checked in at Coach ${prev.coach} by ${prev.tteId} at ${prev.checkedInAt}.`,
+        reason: `Passenger ${paxName} was already boarded — review Previous TTE Checks below.`,
         ticketId,
-        ticket: updated,
+        ticket: { ...updated, scanTimeline: priorTimeline },
       };
     }
 
@@ -974,18 +1134,16 @@ function processSingleVerification(evt) {
        WHERE id = ?`
     ).run(nextState, JSON.stringify(paxCheckins), scannedAt, tteId, coach, ticketId);
 
-    db.prepare(
-      `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-       VALUES (?, ?, ?, ?, 'VALID', ?, ?, ?)`
-    ).run(
+    recordTteScanEvent({
       ticketId,
       tteId,
       coach,
       mode,
-      `Boarded ${passengerIndices.length} pax (${nextBoardedCount}/${paxCount} total) in Coach ${coach}`,
+      verdict: 'VALID',
+      notes: `Boarded ${passengerIndices.length} pax (${nextBoardedCount}/${paxCount} total) in Coach ${coach}`,
       scannedAt,
-      now
-    );
+      now,
+    });
 
     const updated = formatRowTicket(
       db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
@@ -994,53 +1152,67 @@ function processSingleVerification(evt) {
       verdict: 'VALID',
       reason: `Attendance recorded: ${nextBoardedCount}/${paxCount} passenger(s) boarded (Coach ${coach}).`,
       ticketId,
-      ticket: updated,
+      ticket: { ...updated, scanTimeline: priorTimeline },
     };
   }
 
   if (row.state === 'CHECKED_IN' || row.state === 'CONFLICT') {
     if (row.ticket_type === 'SEASON') {
       db.prepare(
-        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-         VALUES (?, ?, ?, ?, 'VALID', ?, ?, ?)`
-      ).run(
+        `UPDATE tickets
+         SET checked_in_at = ?, checked_in_by = ?, checked_in_coach = ?
+         WHERE id = ?`
+      ).run(scannedAt, tteId, coach, ticketId);
+
+      recordTteScanEvent({
         ticketId,
         tteId,
         coach,
         mode,
-        `Unlimited-trip Season Pass check by ${tteId} (${coach}) — verify holder Govt ID`,
+        verdict: 'VALID',
+        notes: `Unlimited-trip Season Pass check by ${tteId} (${coach})`,
         scannedAt,
-        now
-      );
+        now,
+      });
 
+      const updated = formatRowTicket(
+        db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
+      );
       return {
         verdict: 'VALID',
         reason:
           'Active Season Pass (Unlimited Trips) — verify passenger matches holder name + original Govt ID.',
         ticketId,
-        ticket,
+        ticket: { ...updated, scanTimeline: priorTimeline },
       };
     }
 
     if (recheckConfirmed) {
       db.prepare(
-        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-         VALUES (?, ?, ?, ?, 'VALID', ?, ?, ?)`
-      ).run(
+        `UPDATE tickets
+         SET state = 'CHECKED_IN', checked_in_at = ?, checked_in_by = ?, checked_in_coach = ?
+         WHERE id = ?`
+      ).run(scannedAt, tteId, coach, ticketId);
+
+      recordTteScanEvent({
         ticketId,
         tteId,
         coach,
         mode,
-        `Shift re-check confirmed by ${tteId} in Coach ${coach}`,
+        verdict: 'VALID',
+        notes: `Shift re-check confirmed by ${tteId} in Coach ${coach}`,
         scannedAt,
-        now
-      );
+        now,
+      });
 
+      const updated = formatRowTicket(
+        db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
+      );
       return {
         verdict: 'VALID',
-        reason: `Shift re-check confirmed (originally checked by ${row.checked_in_by} in ${row.checked_in_coach}).`,
+        reason: 'Shift re-check confirmed.',
         ticketId,
-        ticket,
+        ticket: { ...updated, scanTimeline: priorTimeline },
       };
     }
 
@@ -1053,18 +1225,16 @@ function processSingleVerification(evt) {
       );
     }
 
-    db.prepare(
-      `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-       VALUES (?, ?, ?, ?, 'DUPLICATE', ?, ?, ?)`
-    ).run(
+    recordTteScanEvent({
       ticketId,
       tteId,
       coach,
       mode,
-      `Duplicate scan after ${row.checked_in_by} (${row.checked_in_coach}) at ${row.checked_in_at}`,
+      verdict: 'DUPLICATE',
+      notes: `Re-scanned in Coach ${coach} by ${tteId}`,
       scannedAt,
-      now
-    );
+      now,
+    });
 
     const updated = formatRowTicket(
       db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
@@ -1072,9 +1242,9 @@ function processSingleVerification(evt) {
 
     return {
       verdict: 'DUPLICATE',
-      reason: `Already verified at Coach ${row.checked_in_coach} by ${row.checked_in_by} at ${row.checked_in_at}.`,
+      reason: 'Ticket already checked in — review Previous TTE Checks below.',
       ticketId,
-      ticket: updated,
+      ticket: { ...updated, scanTimeline: priorTimeline },
       previousCheckIn: {
         tteId: row.checked_in_by,
         coach: row.checked_in_coach,
@@ -1090,20 +1260,18 @@ function processSingleVerification(evt) {
      WHERE id = ?`
   ).run(scannedAt, tteId, coach, ticketId);
 
-  db.prepare(
-    `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-     VALUES (?, ?, ?, ?, 'VALID', ?, ?, ?)`
-  ).run(
+  recordTteScanEvent({
     ticketId,
     tteId,
     coach,
     mode,
-    parsedCompact
+    verdict: 'VALID',
+    notes: parsedCompact
       ? `QR verified (${mode}) in Coach ${coach}`
       : `Manual ID verified (${mode}) in Coach ${coach}`,
     scannedAt,
-    now
-  );
+    now,
+  });
 
   const updated = formatRowTicket(
     db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
@@ -1111,9 +1279,13 @@ function processSingleVerification(evt) {
 
   return {
     verdict: 'VALID',
-    reason: 'Authentic Ed25519 signature & active registry status confirmed.',
+    delayExtendedMins,
+    reason:
+      delayExtendedMins > 0
+        ? `Authentic Ed25519 signature confirmed (within +${delayExtendedMins} min NTES train delay extension).`
+        : 'Authentic Ed25519 signature & active registry status confirmed.',
     ticketId,
-    ticket: updated,
+    ticket: { ...updated, scanTimeline: priorTimeline },
   };
 }
 
@@ -1154,6 +1326,7 @@ app.get('/api/central/audit', (_req, res) => {
         'CANCELLED',
         'DUPLICATE',
         'EXPIRED',
+        'NOT_YET_VALID',
         'WRONG_TRAIN',
         'WL_DENIED',
       ].includes(e.verdict)
@@ -1161,7 +1334,13 @@ app.get('/api/central/audit', (_req, res) => {
     offlineSyncedScans: events.filter((e) => e.mode === 'OFFLINE_SYNC').length,
   };
 
-  res.json({ stats, tickets, events, keyInfo: getPublicKeyInfo() });
+  res.json({
+    stats,
+    tickets,
+    events,
+    trainDelays: getTrainDelayMap(),
+    keyInfo: getPublicKeyInfo(),
+  });
 });
 
 app.listen(PORT, () => {

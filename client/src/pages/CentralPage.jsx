@@ -10,7 +10,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   ShieldAlert,
+  Clock,
 } from 'lucide-react';
+import { TRAINS } from '../data/railwayData.js';
 
 const STATE_BADGES = {
   ISSUED: 'bg-slate-100 text-slate-700',
@@ -28,6 +30,7 @@ const VERDICT_BADGES = {
   WRONG_TRAIN: 'bg-red-100 text-red-700',
   CANCELLED: 'bg-red-100 text-red-700',
   EXPIRED: 'bg-red-100 text-red-700',
+  NOT_YET_VALID: 'bg-red-100 text-red-700',
   TAMPERED: 'bg-red-100 text-red-700',
 };
 
@@ -53,6 +56,8 @@ export default function CentralPage() {
   const [search, setSearch] = useState('');
   const [stateFilter, setStateFilter] = useState('ALL');
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [delayTrain, setDelayTrain] = useState(TRAINS[0]?.number || '12728');
+  const [savingDelay, setSavingDelay] = useState(false);
 
   const loadAudit = useCallback(async () => {
     try {
@@ -97,6 +102,22 @@ export default function CentralPage() {
     });
     if (res.ok) {
       await loadAudit();
+    }
+  };
+
+  const handleSetTrainDelay = async (delayMinutes) => {
+    try {
+      setSavingDelay(true);
+      const res = await fetch('/api/trains/delay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trainNumber: delayTrain, delayMinutes }),
+      });
+      if (res.ok) {
+        await loadAudit();
+      }
+    } finally {
+      setSavingDelay(false);
     }
   };
 
@@ -241,6 +262,64 @@ export default function CentralPage() {
                 </p>
               </div>
             ))}
+          </div>
+
+          {/* NTES Live Train Delay Extension Bar */}
+          <div className="rounded-lg border border-slate-200 bg-[#f8fbfb] px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs">
+              <Clock className="w-4 h-4 text-[#0f4c5c] shrink-0" />
+              <div>
+                <span className="font-bold text-[#09323d]">
+                  NTES Train Delay Control
+                </span>
+                <span className="text-slate-500 ml-2 hidden sm:inline">
+                  Extends ticket validity only for delayed trains (synced to TTE HHT offline cache)
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={delayTrain}
+                onChange={(e) => setDelayTrain(e.target.value)}
+                className="rounded-[4px] border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-[#09323d] focus:outline-none focus:border-[#0f4c5c] cursor-pointer"
+              >
+                {TRAINS.map((t) => {
+                  const dMins = audit?.trainDelays?.[t.number]?.delayMinutes || 0;
+                  return (
+                    <option key={t.number} value={t.number}>
+                      {t.number} ({dMins > 0 ? `+${dMins}m late` : 'On Time'})
+                    </option>
+                  );
+                })}
+              </select>
+
+              {[
+                { mins: 0, label: 'On Time' },
+                { mins: 120, label: '+2h Late' },
+                { mins: 240, label: '+4h Late' },
+              ].map((opt) => {
+                const activeDelay =
+                  (audit?.trainDelays?.[delayTrain]?.delayMinutes || 0) === opt.mins;
+                return (
+                  <button
+                    key={opt.mins}
+                    type="button"
+                    disabled={savingDelay}
+                    onClick={() => handleSetTrainDelay(opt.mins)}
+                    className={`px-3 py-1.5 rounded-[4px] text-xs font-semibold border cursor-pointer ${
+                      activeDelay
+                        ? opt.mins === 0
+                          ? 'bg-emerald-600 border-emerald-600 text-white'
+                          : 'bg-[#ea5e13] border-[#ea5e13] text-white'
+                        : 'bg-white border-slate-300 text-[#09323d] hover:border-[#0f4c5c]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Search, Filter & Tab Switcher */}

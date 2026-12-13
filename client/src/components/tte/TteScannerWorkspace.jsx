@@ -13,6 +13,7 @@ import {
   UserCheck,
   RotateCcw,
   ZoomIn,
+  Clock,
 } from 'lucide-react';
 import {
   verifyOffline,
@@ -31,6 +32,18 @@ function fmtRailDateTime(iso) {
   const hh = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
   return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
+}
+
+function fmtTimelineTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  const sec = String(d.getSeconds()).padStart(2, '0');
+  return `${dd}/${mm} · ${hh}:${min}:${sec}`;
 }
 
 function fmtRailDate(iso) {
@@ -529,6 +542,8 @@ export default function TteScannerWorkspace({
                     {result.verdict === 'CANCELLED' &&
                       'CANCELLED / REFUNDED'}
                     {result.verdict === 'EXPIRED' && 'EXPIRED TICKET'}
+                    {result.verdict === 'NOT_YET_VALID' &&
+                      'FUTURE DATE · NOT VALID TODAY'}
                     {result.verdict === 'TAMPERED' && 'FAKE / TAMPERED TICKET'}
                   </h3>
                   <p className="text-[11px] opacity-90 tabular-nums font-medium truncate">
@@ -553,6 +568,12 @@ export default function TteScannerWorkspace({
             </div>
 
             <div className="p-4 sm:p-6 space-y-4">
+              {result.delayExtendedMins > 0 && (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900">
+                  NTES Delay Grace Applied: Train running +{result.delayExtendedMins} min late — ticket validity extended accordingly.
+                </div>
+              )}
+
               <p className="text-xs sm:text-sm font-semibold text-slate-800 leading-relaxed break-words">
                 {result.reason}
               </p>
@@ -841,6 +862,83 @@ export default function TteScannerWorkspace({
                           </div>
                         </div>
                       )}
+
+                    {/* Card 4: Previous TTE Checks Before Current Officer */}
+                    {Array.isArray(t.scanTimeline) && t.scanTimeline.length > 0 && (
+                      <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                          <div className="flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5 text-[#0f4c5c]" />
+                            <h4 className="text-xs font-bold text-[#0f4c5c] uppercase tracking-wider">
+                              Previous TTE Checks ({t.scanTimeline.length})
+                            </h4>
+                          </div>
+                          <span
+                            className={`text-[10.5px] font-bold px-2 py-0.5 rounded ${
+                              t.state === 'CHECKED_IN'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : t.state === 'CONFLICT' || t.state === 'PARTIAL_CHECKIN'
+                                ? 'bg-amber-100 text-amber-800'
+                                : t.state === 'CANCELLED'
+                                ? 'bg-red-100 text-red-700'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {t.state}
+                          </span>
+                        </div>
+
+                        {/* Chronological Checks (Newest First) */}
+                        <div className="relative pl-4 space-y-3 border-l-2 border-slate-200 ml-1.5">
+                          {t.scanTimeline.map((ev, idx) => {
+                            const dotColor =
+                              ev.verdict === 'VALID'
+                                ? 'bg-emerald-500'
+                                : ev.verdict === 'DUPLICATE' || ev.verdict === 'WAITLIST'
+                                ? 'bg-amber-500'
+                                : 'bg-red-500';
+                            const verdictBadge =
+                              ev.verdict === 'VALID'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : ev.verdict === 'DUPLICATE' || ev.verdict === 'WAITLIST'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-red-100 text-red-700';
+
+                            return (
+                              <div key={ev.id || idx} className="relative text-xs">
+                                <span
+                                  className={`absolute -left-[21px] top-1.5 w-2.5 h-2.5 rounded-full ring-2 ring-white ${dotColor}`}
+                                />
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold text-[#09323d]">
+                                      #{t.scanTimeline.length - idx} · {ev.tte_id}
+                                    </span>
+                                    <span className="text-[11px] font-semibold text-slate-600">
+                                      (Coach {ev.coach})
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">
+                                      {ev.mode === 'OFFLINE_SYNC' ? 'OFFLINE' : ev.mode}
+                                    </span>
+                                    <span
+                                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${verdictBadge}`}
+                                    >
+                                      {ev.verdict}
+                                    </span>
+                                  </div>
+                                </div>
+                                <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                                  {fmtTimelineTime(ev.scanned_at)}
+                                  {ev.notes ? ` — ${ev.notes}` : ''}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })()}
