@@ -108,6 +108,7 @@ export default function IssuePage() {
     platformStation: 'SC',
     seasonDuration: 'MONTHLY',
     seasonClass: 'II',
+    seasonChannel: 'ONLINE',
     unitFare: 0,
     totalFare: 0,
     passengers: [{ name: 'Kiran Kumar', age: '26', gender: 'M', berthPref: 'LB' }],

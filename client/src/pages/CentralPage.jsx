@@ -19,6 +19,7 @@ const STATE_BADGES = {
   PARTIAL_CHECKIN: 'bg-teal-50 text-[#0f4c5c] border border-[#0f4c5c]/30',
   CHECKED_IN: 'bg-emerald-100 text-emerald-800',
   CANCELLED: 'bg-red-100 text-red-700',
+  IMPERSONATION: 'bg-red-100 text-red-700',
   CONFLICT: 'bg-amber-100 text-amber-800',
 };
 
@@ -31,6 +32,7 @@ const VERDICT_BADGES = {
   CANCELLED: 'bg-red-100 text-red-700',
   EXPIRED: 'bg-red-100 text-red-700',
   NOT_YET_VALID: 'bg-red-100 text-red-700',
+  IMPERSONATION: 'bg-red-100 text-red-700',
   TAMPERED: 'bg-red-100 text-red-700',
 };
 

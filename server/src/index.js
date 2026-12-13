@@ -325,6 +325,26 @@ app.post('/api/tickets/issue', async (req, res) => {
       ticketType,
       travelClass,
     });
+    const seasonIdShort = (() => {
+      if (ticketType !== 'SEASON') return '';
+      const rawType = String(b.idType || 'Aadhaar Card').toUpperCase();
+      const tag = rawType.includes('PAN')
+        ? 'PAN'
+        : rawType.includes('VOTER')
+        ? 'VOTERID'
+        : rawType.includes('DRIV')
+        ? 'DL'
+        : rawType.includes('PASS')
+        ? 'PASSPORT'
+        : 'AADHAAR';
+      const last4 = String(b.idLast4 || '0000')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(-4)
+        .padStart(4, '0');
+      return `${tag}-${last4}`;
+    })();
+
     const paxList =
       ticketType === 'RESERVED'
         ? (b.passengers || []).map((p, i) => ({
@@ -335,7 +355,14 @@ app.post('/api/tickets/issue', async (req, res) => {
             status: allotment[i]?.currentStatus || 'CNF',
           }))
         : ticketType === 'SEASON'
-        ? [b.passengers?.[0] || { name: 'Commuter', age: '25', gender: 'M' }]
+        ? [
+            {
+              ...(b.passengers?.[0] || { name: 'Commuter', age: '25', gender: 'M' }),
+              idType: b.idType || 'Aadhaar Card',
+              idLast4: String(b.idLast4 || '0000').slice(-4),
+              idMask: seasonIdShort,
+            },
+          ]
         : [{ adults: b.adults || 1, children: b.children || 0 }];
 
     const paxSummary =
@@ -348,7 +375,7 @@ app.post('/api/tickets/issue', async (req, res) => {
             )
             .join(',')
         : ticketType === 'SEASON'
-        ? `${(paxList[0]?.name || 'PASS').trim().toUpperCase().slice(0, 18)}:${paxList[0]?.age || 25}${paxList[0]?.gender || 'M'}`
+        ? `${(paxList[0]?.name || 'PASS').trim().toUpperCase().slice(0, 18)}:${paxList[0]?.age || 25}${paxList[0]?.gender || 'M'}:${seasonIdShort}`
         : `A${b.adults || 1}C${b.children || 0}`;
 
     const totalFare = Number(b.totalFare) || 10;
@@ -723,8 +750,14 @@ function recordTteScanEvent({
     )
     .get(ticketId);
 
-  // Replace a TTE's pending DUPLICATE row with their final check outcome (1 final row per TTE visit)
-  if (latest && latest.tte_id === tteId && latest.verdict === 'DUPLICATE') {
+  // Replace a TTE's pending row when finalizing outcome (1 final row per TTE visit)
+  if (
+    latest &&
+    latest.tte_id === tteId &&
+    (latest.verdict === 'DUPLICATE' ||
+      latest.verdict === 'IMPERSONATION' ||
+      verdict === 'IMPERSONATION')
+  ) {
     db.prepare(
       `UPDATE scan_events
        SET coach = ?, mode = ?, verdict = ?, notes = ?, scanned_at = ?, synced_at = ?
@@ -747,6 +780,7 @@ function processSingleVerification(evt) {
   const mode = evt.mode === 'OFFLINE_SYNC' ? 'OFFLINE_SYNC' : 'ONLINE';
   const scannedAt = evt.scannedAt || now;
   const recheckConfirmed = Boolean(evt.recheckConfirmed);
+  const impersonationFlag = Boolean(evt.impersonationFlag);
   const passengerIndices = Array.isArray(evt.passengerIndices)
     ? evt.passengerIndices.map(Number).filter((n) => Number.isInteger(n) && n >= 0)
     : null;
@@ -813,10 +847,12 @@ function processSingleVerification(evt) {
 
   const ticket = formatRowTicket(row);
   const rawPrior = ticket.scanTimeline || [];
-  const priorTimeline =
-    rawPrior[0]?.tte_id === tteId && rawPrior[0]?.verdict === 'DUPLICATE'
-      ? rawPrior.slice(1)
-      : rawPrior;
+  const isFinalizingOwnLatest =
+    rawPrior[0]?.tte_id === tteId &&
+    (rawPrior[0]?.verdict === 'DUPLICATE' ||
+      impersonationFlag ||
+      recheckConfirmed);
+  const priorTimeline = isFinalizingOwnLatest ? rawPrior.slice(1) : rawPrior;
 
   if (row.state === 'CANCELLED') {
     const isWlAutoCancelled =
@@ -951,6 +987,86 @@ function processSingleVerification(evt) {
         ticket: { ...ticket, scanTimeline: priorTimeline },
       };
     }
+  }
+
+  if (impersonationFlag) {
+    db.prepare(
+      `UPDATE tickets
+       SET state = 'IMPERSONATION', checked_in_at = ?, checked_in_by = ?, checked_in_coach = ?
+       WHERE id = ?`
+    ).run(scannedAt, tteId, coach, ticketId);
+
+    recordTteScanEvent({
+      ticketId,
+      tteId,
+      coach,
+      mode,
+      verdict: 'IMPERSONATION',
+      notes: `Govt ID mismatch flagged by ${tteId} (Coach ${coach}) — suspected pass sharing`,
+      scannedAt,
+      now,
+    });
+
+    const updated = formatRowTicket(
+      db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
+    );
+    return {
+      verdict: 'IMPERSONATION',
+      reason:
+        'Govt ID mismatch flagged by TTE — suspected Season Pass sharing / impersonation.',
+      ticketId,
+      ticket: { ...updated, scanTimeline: priorTimeline },
+    };
+  }
+
+  if (row.state === 'IMPERSONATION') {
+    if (recheckConfirmed) {
+      db.prepare(
+        `UPDATE tickets
+         SET state = 'CHECKED_IN', checked_in_at = ?, checked_in_by = ?, checked_in_coach = ?
+         WHERE id = ?`
+      ).run(scannedAt, tteId, coach, ticketId);
+
+      recordTteScanEvent({
+        ticketId,
+        tteId,
+        coach,
+        mode,
+        verdict: 'VALID',
+        notes: `Identity re-verified by ${tteId} (${coach}) — impersonation flag cleared`,
+        scannedAt,
+        now,
+      });
+
+      const updated = formatRowTicket(
+        db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
+      );
+      return {
+        verdict: 'VALID',
+        reason: 'Original Pass Holder Govt ID verified — flag cleared.',
+        ticketId,
+        ticket: { ...updated, scanTimeline: priorTimeline },
+      };
+    }
+
+    recordTteScanEvent({
+      ticketId,
+      tteId,
+      coach,
+      mode,
+      verdict: 'IMPERSONATION',
+      notes: `Blocked due to prior impersonation flag (scanned in Coach ${coach} by ${tteId})`,
+      scannedAt,
+      now,
+    });
+
+    return {
+      verdict: 'IMPERSONATION',
+      reason:
+        'Season Pass was flagged for Govt ID mismatch — verify original holder ID or block travel.',
+      ticketId,
+      ticket: { ...ticket, scanTimeline: priorTimeline },
+    };
   }
 
   const firstAllot = ticket.allotment?.[0] || {};
@@ -1329,6 +1445,7 @@ app.get('/api/central/audit', (_req, res) => {
         'NOT_YET_VALID',
         'WRONG_TRAIN',
         'WL_DENIED',
+        'IMPERSONATION',
       ].includes(e.verdict)
     ).length,
     offlineSyncedScans: events.filter((e) => e.mode === 'OFFLINE_SYNC').length,

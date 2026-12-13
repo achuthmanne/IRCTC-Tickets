@@ -342,9 +342,14 @@ export function OfficialUtsThermalTicket({ ticket, qrDataUrl }) {
               <span className="text-[10px] text-slate-500 block">
                 PASS HOLDER
               </span>
-              <strong className="text-black uppercase">
+              <strong className="text-black uppercase block">
                 {pax.name} ({pax.age}/{pax.gender})
               </strong>
+              {(pax.idMask || pax.idLast4) && (
+                <span className="text-[10.5px] font-semibold text-[#84251c] tabular-nums">
+                  ID: {pax.idMask ? pax.idMask.replace('-', ' ****') : `GOVT ID ****${pax.idLast4}`}
+                </span>
+              )}
             </div>
             <div>
               <span className="text-[10px] text-slate-500 block">CLASS</span>

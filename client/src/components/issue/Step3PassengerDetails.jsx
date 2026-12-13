@@ -17,6 +17,42 @@ const BERTH_PREFS = [
   { code: 'SU', label: 'Side Upper' },
 ];
 
+const SEASON_ID_SPECS = {
+  'Aadhaar Card': {
+    label: 'Last 4 Digits',
+    placeholder: '4821',
+    digitsOnly: true,
+    hint: 'Enter last 4 digits of 12-digit Aadhaar',
+  },
+  'PAN Card': {
+    label: 'Last 4 Characters',
+    placeholder: '234F',
+    digitsOnly: false,
+    hint: 'Enter last 4 characters of PAN (e.g. 234F)',
+  },
+  'Voter ID': {
+    label: 'Last 4 Characters',
+    placeholder: '4567',
+    digitsOnly: false,
+    hint: 'Enter last 4 characters of EPIC number',
+  },
+  'Driving Licence': {
+    label: 'Last 4 Digits',
+    placeholder: '2345',
+    digitsOnly: true,
+    hint: 'Enter last 4 digits of Driving Licence',
+  },
+  Passport: {
+    label: 'Last 4 Digits',
+    placeholder: '8912',
+    digitsOnly: true,
+    hint: 'Enter last 4 digits of Passport number',
+  },
+};
+
+const SEASON_ID_TYPES = Object.keys(SEASON_ID_SPECS);
+const LINKED_IRCTC_AADHAAR = { idType: 'Aadhaar Card', idLast4: '4821' };
+
 export default function Step3PassengerDetails({
   booking,
   setBooking,
@@ -80,10 +116,16 @@ export default function Step3PassengerDetails({
     ? 10 * (adults + children)
     : Math.round(unitFare * adults + unitFare * 0.5 * children);
 
+  const activeIdType = booking.idType || 'Aadhaar Card';
+  const activeIdSpec = SEASON_ID_SPECS[activeIdType] || SEASON_ID_SPECS['Aadhaar Card'];
+  const isSeasonOnline = (booking.seasonChannel || 'ONLINE') === 'ONLINE';
+
   const passengersValid = isUtsCounter
     ? adults >= 1
     : isSeason
-    ? passengers[0]?.name.trim().length >= 2 && Number(passengers[0]?.age) >= 5
+    ? passengers[0]?.name.trim().length >= 2 &&
+      Number(passengers[0]?.age) >= 5 &&
+      (isSeasonOnline || (booking.idLast4 || '').trim().length === 4)
     : passengers.every(
         (p) =>
           p.name.trim().length >= 2 &&
@@ -209,6 +251,125 @@ export default function Step3PassengerDetails({
                   </div>
                 )}
               </div>
+
+              {isSeason && (
+                <div className="pt-4 border-t border-slate-100 space-y-4">
+                  {/* Season Pass Booking Channel: Online Auto-Fetch vs Counter Manual Entry */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <span className="text-xs font-bold text-[#09323d] block">
+                        Identity Verification Mode (MST / QST)
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        {isSeasonOnline
+                          ? 'Online booking automatically fetches Aadhaar from linked IRCTC / UTS profile.'
+                          : 'Station counter clerk asks commuter for original Govt ID proof and enters last 4 digits.'}
+                      </span>
+                    </div>
+
+                    <div className="inline-flex rounded-[4px] border border-slate-300 bg-white p-0.5 shrink-0">
+                      {[
+                        { id: 'ONLINE', label: 'Online (IRCTC Linked)' },
+                        { id: 'COUNTER', label: 'Station Counter' },
+                      ].map((ch) => (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() =>
+                            setBooking((prev) => ({
+                              ...prev,
+                              seasonChannel: ch.id,
+                              ...(ch.id === 'ONLINE'
+                                ? LINKED_IRCTC_AADHAAR
+                                : { idLast4: '' }),
+                            }))
+                          }
+                          className={`px-3 py-1.5 rounded-[3px] text-xs font-semibold cursor-pointer ${
+                            (booking.seasonChannel || 'ONLINE') === ch.id
+                              ? 'bg-[#0f4c5c] text-white'
+                              : 'text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {ch.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {isSeasonOnline ? (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[#09323d]">
+                        Auto-Fetched Govt ID:{' '}
+                        <strong className="text-[#0f4c5c] tabular-nums">
+                          Aadhaar Card · **** {LINKED_IRCTC_AADHAAR.idLast4}
+                        </strong>
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10.5px] font-bold">
+                        IRCTC Aadhaar Linked
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-end">
+                      <div className="sm:col-span-5 space-y-1.5">
+                        <label className="block text-xs font-semibold text-slate-600">
+                          Commuter Govt ID Proof
+                        </label>
+                        <div className="relative">
+                          <select
+                            value={activeIdType}
+                            onChange={(e) => {
+                              const nextType = e.target.value;
+                              const nextSpec = SEASON_ID_SPECS[nextType];
+                              setBooking((prev) => ({
+                                ...prev,
+                                idType: nextType,
+                                idLast4: nextSpec?.digitsOnly
+                                  ? (prev.idLast4 || '').replace(/\D/g, '').slice(0, 4)
+                                  : prev.idLast4 || '',
+                              }));
+                            }}
+                            className="w-full appearance-none rounded-[4px] border border-slate-300 bg-white pl-3.5 pr-9 py-2.5 text-sm font-semibold text-[#09323d] focus:outline-none focus:border-[#0f4c5c] cursor-pointer"
+                          >
+                            {SEASON_ID_TYPES.map((t) => (
+                              <option key={t} value={t}>
+                                {t}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                        </div>
+                      </div>
+
+                      <div className="sm:col-span-4 space-y-1.5">
+                        <label className="block text-xs font-semibold text-slate-600">
+                          {activeIdType} · {activeIdSpec.label}
+                        </label>
+                        <input
+                          type="text"
+                          inputMode={activeIdSpec.digitsOnly ? 'numeric' : 'text'}
+                          maxLength={4}
+                          value={booking.idLast4 || ''}
+                          onChange={(e) => {
+                            const cleaned = activeIdSpec.digitsOnly
+                              ? e.target.value.replace(/\D/g, '')
+                              : e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                            setBooking((prev) => ({
+                              ...prev,
+                              idLast4: cleaned.slice(0, 4),
+                            }));
+                          }}
+                          placeholder={activeIdSpec.placeholder}
+                          className="w-full rounded-[4px] border border-slate-300 px-3.5 py-2.5 text-sm tabular-nums font-bold tracking-widest uppercase text-[#09323d] focus:outline-none focus:border-[#0f4c5c]"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3 text-[11px] text-slate-500 pb-1">
+                        {activeIdSpec.hint}. Zero full ID leaked.
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ))}
 

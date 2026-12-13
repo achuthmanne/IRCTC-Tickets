@@ -100,6 +100,7 @@ export default function TteScannerWorkspace({
   const [verifying, setVerifying] = useState(false);
   const [result, setResult] = useState(null);
   const [selectedPax, setSelectedPax] = useState([]);
+  const [seasonIdVerified, setSeasonIdVerified] = useState(false);
   const [history, setHistory] = useState([]);
 
   const stopCamera = async () => {
@@ -149,10 +150,12 @@ export default function TteScannerWorkspace({
     qrString = null,
     manualTicketId = null,
     recheckConfirmed = false,
+    impersonationFlag = false,
     passengerIndices = null,
   }) => {
     try {
       setVerifying(true);
+      setSeasonIdVerified(false);
       setLastPayload({ qrString, manualTicketId });
 
       const runOfflineFallback = () =>
@@ -163,6 +166,7 @@ export default function TteScannerWorkspace({
           coach: session.coach,
           dutyTrainNumber: session.trainNumber,
           recheckConfirmed,
+          impersonationFlag,
           passengerIndices,
         });
 
@@ -185,6 +189,7 @@ export default function TteScannerWorkspace({
                 dutyTrainNumber: session.trainNumber,
                 mode: 'ONLINE',
                 recheckConfirmed,
+                impersonationFlag,
                 passengerIndices,
               }),
             },
@@ -544,6 +549,8 @@ export default function TteScannerWorkspace({
                     {result.verdict === 'EXPIRED' && 'EXPIRED TICKET'}
                     {result.verdict === 'NOT_YET_VALID' &&
                       'FUTURE DATE · NOT VALID TODAY'}
+                    {result.verdict === 'IMPERSONATION' &&
+                      'ID MISMATCH · IMPERSONATION FLAGGED'}
                     {result.verdict === 'TAMPERED' && 'FAKE / TAMPERED TICKET'}
                   </h3>
                   <p className="text-[11px] opacity-90 tabular-nums font-medium truncate">
@@ -683,6 +690,117 @@ export default function TteScannerWorkspace({
                     </div>
                   </div>
                 )}
+
+              {result.verdict === 'VALID' &&
+                result.ticket?.ticket_type === 'SEASON' && (() => {
+                  const holder = result.ticket.passengers?.[0] || {};
+                  const boundIdText = holder.idMask
+                    ? holder.idMask.replace('-', ' ending **** ')
+                    : holder.idLast4
+                    ? `${holder.idType || 'Govt ID'} ending **** ${holder.idLast4}`
+                    : 'Original Govt ID matching Pass Holder';
+                  return (
+                    <div
+                      className={`rounded-lg border p-3.5 sm:p-4 space-y-3 ${
+                        seasonIdVerified
+                          ? 'border-emerald-300 bg-emerald-50/70'
+                          : 'border-amber-300 bg-amber-50'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className={`text-[11px] font-bold uppercase tracking-wider ${
+                            seasonIdVerified ? 'text-emerald-800' : 'text-amber-900'
+                          }`}
+                        >
+                          {seasonIdVerified
+                            ? 'Identity Verified · Pass Holder Confirmed'
+                            : 'Identity Check Required (Season Pass)'}
+                        </span>
+                      </div>
+
+                      <div className="text-xs space-y-1 text-[#09323d]">
+                        <p>
+                          Holder:{' '}
+                          <strong className="uppercase">
+                            {holder.name || 'Commuter'} ({holder.age || '—'}/{holder.gender || '—'})
+                          </strong>
+                        </p>
+                        <p>
+                          Bound Govt ID:{' '}
+                          <strong className="tabular-nums text-[#0f4c5c]">
+                            {boundIdText}
+                          </strong>
+                        </p>
+                      </div>
+
+                      {!seasonIdVerified && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setSeasonIdVerified(true)}
+                            className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-[4px] bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            ID Matched · Allow
+                          </button>
+
+                          {lastPayload && (
+                            <button
+                              type="button"
+                              disabled={verifying}
+                              onClick={() =>
+                                runVerification({
+                                  ...lastPayload,
+                                  impersonationFlag: true,
+                                })
+                              }
+                              className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-[4px] border border-red-300 bg-white hover:bg-red-50 disabled:opacity-50 text-red-700 text-xs font-semibold cursor-pointer"
+                            >
+                              <ShieldAlert className="w-4 h-4" />
+                              ID Mismatch / Impersonation
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+              {result.verdict === 'IMPERSONATION' &&
+                lastPayload &&
+                Array.isArray(result.ticket?.scanTimeline) &&
+                result.ticket.scanTimeline.length > 0 && (() => {
+                  const holder = result.ticket.passengers?.[0] || {};
+                  const boundIdText = holder.idMask
+                    ? holder.idMask.replace('-', ' **** ')
+                    : holder.idLast4
+                    ? `**** ${holder.idLast4}`
+                    : 'Original Govt ID';
+                  return (
+                    <div className="rounded-lg border border-red-200 bg-red-50 p-3.5 space-y-2.5">
+                      <p className="text-xs font-semibold text-red-900">
+                        Verify passenger original{' '}
+                        <strong className="tabular-nums">{boundIdText}</strong>{' '}
+                        ({holder.name || 'Pass Holder'}). If original holder is
+                        present now, you can clear the flag:
+                      </p>
+                      <button
+                        type="button"
+                        disabled={verifying}
+                        onClick={() =>
+                          runVerification({
+                            ...lastPayload,
+                            recheckConfirmed: true,
+                          })
+                        }
+                        className="w-full sm:w-auto px-4 py-2.5 rounded-[4px] bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Original Holder Verified · Clear Flag
+                      </button>
+                    </div>
+                  );
+                })()}
 
               {result.verdict === 'DUPLICATE' && lastPayload && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 space-y-2.5">

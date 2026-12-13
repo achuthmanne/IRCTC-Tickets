@@ -142,9 +142,12 @@ export async function getCachedManifestTickets() {
 
 async function appendOfflineTimeline(db, ticketsById, parsedTicket, eventData, ticketPatch = {}) {
   const existing = parsedTicket.scanTimeline || [];
-  const replaceTopDuplicate =
-    existing[0]?.tte_id === eventData.tteId && existing[0]?.verdict === 'DUPLICATE';
-  const priorTimeline = replaceTopDuplicate ? existing.slice(1) : existing;
+  const replaceTop =
+    existing[0]?.tte_id === eventData.tteId &&
+    (existing[0]?.verdict === 'DUPLICATE' ||
+      existing[0]?.verdict === 'IMPERSONATION' ||
+      eventData.verdict === 'IMPERSONATION');
+  const priorTimeline = replaceTop ? existing.slice(1) : existing;
 
   const newEntry = {
     id: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -184,6 +187,7 @@ export async function verifyOffline({
   coach,
   dutyTrainNumber = 'ALL',
   recheckConfirmed = false,
+  impersonationFlag = false,
   passengerIndices = null,
 }) {
   const db = await getDb();
@@ -293,6 +297,35 @@ export async function verifyOffline({
           bookingStatus: p.status,
           currentStatus: p.status,
         })),
+        paxCheckins: {},
+        state: 'ISSUED',
+      };
+    } else if (!ticketsById[ticketId] && parts[2] === 'SEASON' && parts[11]) {
+      const [pName, pAgeSex = '', pIdMask = ''] = parts[11].split(':');
+      parsedTicket = {
+        id: ticketId,
+        ticket_type: parts[2],
+        pnr: parts[3],
+        train_number: parts[4],
+        journey_date: parts[5],
+        from_code: parts[6],
+        to_code: parts[7],
+        travel_class: parts[8],
+        quota: parts[9],
+        season_duration: parts[10],
+        paxSummary: parts[11],
+        total_fare: Number(parts[12]),
+        issued_at: new Date(Number(parts[13]) * 1000).toISOString(),
+        expires_at: new Date(Number(parts[14]) * 1000).toISOString(),
+        passengers: [
+          {
+            name: pName || 'COMMUTER',
+            age: pAgeSex.slice(0, -1) || '—',
+            gender: pAgeSex.slice(-1) || '—',
+            idMask: pIdMask || '',
+          },
+        ],
+        allotment: [],
         paxCheckins: {},
         state: 'ISSUED',
       };
@@ -461,6 +494,131 @@ export async function verifyOffline({
         offline: true,
       };
     }
+  }
+
+  if (impersonationFlag) {
+    checkedInMap[ticketId] = {
+      state: 'IMPERSONATION',
+      checkedInAt: nowIso,
+      checkedInBy: tteId,
+      checkedInCoach: coach,
+    };
+    await db.put('manifest', checkedInMap, 'checkedInMap');
+    await db.add('outbox', {
+      ticketId,
+      qrString: qrString || null,
+      tteId,
+      coach,
+      dutyTrainNumber,
+      mode: 'OFFLINE_SYNC',
+      scannedAt: nowIso,
+      impersonationFlag: true,
+    });
+    const updatedTicket = await appendOfflineTimeline(
+      db,
+      ticketsById,
+      parsedTicket,
+      {
+        tteId,
+        coach,
+        verdict: 'IMPERSONATION',
+        notes: `Govt ID mismatch flagged offline by ${tteId} (Coach ${coach})`,
+        scannedAt: nowIso,
+      },
+      {
+        state: 'IMPERSONATION',
+        checked_in_at: nowIso,
+        checked_in_by: tteId,
+        checked_in_coach: coach,
+      }
+    );
+    return {
+      verdict: 'IMPERSONATION',
+      reason:
+        'Govt ID mismatch flagged offline — suspected Season Pass sharing / impersonation.',
+      ticketId,
+      ticket: updatedTicket,
+      offline: true,
+    };
+  }
+
+  if (parsedTicket.state === 'IMPERSONATION') {
+    if (recheckConfirmed) {
+      checkedInMap[ticketId] = {
+        state: 'CHECKED_IN',
+        checkedInAt: nowIso,
+        checkedInBy: tteId,
+        checkedInCoach: coach,
+      };
+      await db.put('manifest', checkedInMap, 'checkedInMap');
+      await db.add('outbox', {
+        ticketId,
+        qrString: qrString || null,
+        tteId,
+        coach,
+        dutyTrainNumber,
+        mode: 'OFFLINE_SYNC',
+        scannedAt: nowIso,
+        recheckConfirmed: true,
+      });
+      const updatedTicket = await appendOfflineTimeline(
+        db,
+        ticketsById,
+        parsedTicket,
+        {
+          tteId,
+          coach,
+          verdict: 'VALID',
+          notes: `Identity re-verified offline by ${tteId} (${coach}) — flag cleared`,
+          scannedAt: nowIso,
+        },
+        {
+          state: 'CHECKED_IN',
+          checked_in_at: nowIso,
+          checked_in_by: tteId,
+          checked_in_coach: coach,
+        }
+      );
+      return {
+        verdict: 'VALID',
+        reason: 'Original Pass Holder Govt ID verified offline — flag cleared.',
+        ticketId,
+        ticket: updatedTicket,
+        offline: true,
+      };
+    }
+
+    await db.add('outbox', {
+      ticketId,
+      qrString: qrString || null,
+      tteId,
+      coach,
+      dutyTrainNumber,
+      mode: 'OFFLINE_SYNC',
+      scannedAt: nowIso,
+      recheckConfirmed: false,
+    });
+    const updatedTicket = await appendOfflineTimeline(
+      db,
+      ticketsById,
+      parsedTicket,
+      {
+        tteId,
+        coach,
+        verdict: 'IMPERSONATION',
+        notes: `Blocked due to prior impersonation flag (scanned offline by ${tteId})`,
+        scannedAt: nowIso,
+      },
+      { state: 'IMPERSONATION' }
+    );
+    return {
+      verdict: 'IMPERSONATION',
+      reason:
+        'Season Pass was flagged for Govt ID mismatch — verify original holder ID or block travel.',
+      ticketId,
+      ticket: updatedTicket,
+      offline: true,
+    };
   }
 
   const firstAllot = parsedTicket.allotment?.[0] || {};
