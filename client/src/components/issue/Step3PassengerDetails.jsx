@@ -6,6 +6,7 @@ import {
   Trash2,
   Minus,
 } from 'lucide-react';
+import { getIrctcConvenienceFee } from '../../data/railwayData.js';
 
 const BERTH_PREFS = [
   { code: 'NP', label: 'No Preference' },
@@ -64,8 +65,15 @@ export default function Step3PassengerDetails({
     }));
   };
 
+  const ersConvFee = getIrctcConvenienceFee(booking.travelClass);
+  const ersInsurance = 0.45;
   const totalFare = isReserved
-    ? unitFare * passengers.length + (isOnlineErs ? 18 : 0)
+    ? Number(
+        (
+          unitFare * passengers.length +
+          (isOnlineErs ? ersConvFee + ersInsurance : 0)
+        ).toFixed(2)
+      )
     : isSeason
     ? unitFare
     : ticketType === 'PLATFORM'
@@ -312,10 +320,13 @@ export default function Step3PassengerDetails({
         <div className="flex items-center gap-5">
           <div className="text-right">
             <p className="text-xs text-slate-400 font-medium">
-              Total Payable {isOnlineErs ? '(incl. ₹18 fee)' : ''}
+              Total Payable{' '}
+              {isOnlineErs
+                ? `(incl. ₹${ersConvFee.toFixed(2)} fee + ₹${ersInsurance.toFixed(2)} ins.)`
+                : ''}
             </p>
             <p className="tabular-nums text-lg font-bold text-[#09323d]">
-              ₹{totalFare}
+              ₹{Number(totalFare).toFixed(2)}
             </p>
           </div>
 

@@ -36,6 +36,8 @@ db.exec(`
     invoice_number TEXT NOT NULL,
     passengers_json TEXT NOT NULL,
     allotment_json TEXT NOT NULL,
+    pax_checkins_json TEXT NOT NULL DEFAULT '{}',
+    chart_state TEXT NOT NULL DEFAULT 'CHARTED',
     qr_payload TEXT NOT NULL,
     qr_signature TEXT NOT NULL,
     guilloche_seed TEXT NOT NULL,
@@ -60,5 +62,14 @@ db.exec(`
     synced_at TEXT NOT NULL
   );
 `);
+
+// Safe migrations for existing SQLite files
+const cols = db.prepare(`PRAGMA table_info(tickets)`).all();
+if (!cols.some((c) => c.name === 'pax_checkins_json')) {
+  db.exec(`ALTER TABLE tickets ADD COLUMN pax_checkins_json TEXT NOT NULL DEFAULT '{}'`);
+}
+if (!cols.some((c) => c.name === 'chart_state')) {
+  db.exec(`ALTER TABLE tickets ADD COLUMN chart_state TEXT NOT NULL DEFAULT 'CHARTED'`);
+}
 
 export default db;

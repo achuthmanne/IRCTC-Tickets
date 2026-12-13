@@ -55,20 +55,50 @@ export async function clearTteSession() {
   await db.delete('meta', 'tteSession');
 }
 
-export async function syncManifestFromServer() {
-  const res = await fetch('/api/tte/manifest');
+export async function fetchWithTimeout(url, options = {}, timeoutMs = 3000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function checkServerReachable() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    const res = await fetchWithTimeout('/api/health', { cache: 'no-store' }, 2200);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncManifestFromServer(trainNumber = 'ALL') {
+  const qs = encodeURIComponent(trainNumber || 'ALL');
+  const res = await fetchWithTimeout(`/api/tte/manifest?trainNumber=${qs}`, {}, 4000);
   if (!res.ok) {
     throw new Error(`Manifest sync failed (HTTP ${res.status})`);
   }
   const data = await res.json();
   const db = await getDb();
 
-  // Preserve locally recorded offline check-ins until outbox flushes
+  const outbox = await db.getAll('outbox');
+  const pendingIds = new Set(outbox.map((e) => e.ticketId));
   const existingChecked = (await db.get('manifest', 'checkedInMap')) || {};
-  const mergedChecked = { ...existingChecked, ...(data.checkedInMap || {}) };
+  const mergedChecked = { ...(data.checkedInMap || {}) };
+  for (const [tid, val] of Object.entries(existingChecked)) {
+    if (pendingIds.has(tid) && data.ticketsById?.[tid] && !mergedChecked[tid]) {
+      mergedChecked[tid] = val;
+    }
+  }
 
   await db.put('meta', data.publicKeyHex, 'publicKeyHex');
   await db.put('meta', data.keyId, 'keyId');
+  await db.put('meta', data.trainNumber || trainNumber, 'syncedTrainNumber');
   await db.put('meta', new Date().toISOString(), 'lastSyncedAt');
   await db.put('manifest', data.cancelledIds || [], 'cancelledIds');
   await db.put('manifest', mergedChecked, 'checkedInMap');
@@ -103,12 +133,20 @@ export async function getOfflineStatus() {
   };
 }
 
+export async function getCachedManifestTickets() {
+  const db = await getDb();
+  const tickets = await db.get('manifest', 'tickets');
+  return Array.isArray(tickets) ? tickets : [];
+}
+
 export async function verifyOffline({
   qrString,
   manualTicketId,
   tteId,
   coach,
+  dutyTrainNumber = 'ALL',
   recheckConfirmed = false,
+  passengerIndices = null,
 }) {
   const db = await getDb();
   const [publicKeyHex, cancelledIds = [], checkedInMap = {}, ticketsById = {}] =
@@ -174,24 +212,68 @@ export async function verifyOffline({
       };
     }
 
-    parsedTicket = ticketsById[ticketId] || {
-      id: ticketId,
-      ticket_type: parts[2],
-      pnr: parts[3],
-      train_number: parts[4],
-      journey_date: parts[5],
-      from_code: parts[6],
-      to_code: parts[7],
-      travel_class: parts[8],
-      quota: parts[9],
-      booking_status: parts[10],
-      paxSummary: parts[11],
-      total_fare: Number(parts[12]),
-      expires_at: new Date(Number(parts[14]) * 1000).toISOString(),
-      passengers: [],
-      allotment: [],
-      state: 'ISSUED',
-    };
+    if (!ticketsById[ticketId] && parts[2] === 'RESERVED' && parts[11]) {
+      const compactPax = parts[11].split(',').map((entry) => {
+        const [pName, pAgeSex = '', pSeat = ''] = entry.split(':');
+        const seatStr = pSeat.includes('-')
+          ? `CNF/${pSeat.replace('-', '/')}`
+          : pSeat || parts[10] || 'CNF';
+        return {
+          name: pName || 'PASSENGER',
+          age: pAgeSex.slice(0, -1) || '—',
+          gender: pAgeSex.slice(-1) || '—',
+          status: seatStr,
+        };
+      });
+      parsedTicket = {
+        id: ticketId,
+        ticket_type: parts[2],
+        pnr: parts[3],
+        train_number: parts[4],
+        journey_date: parts[5],
+        from_code: parts[6],
+        to_code: parts[7],
+        travel_class: parts[8],
+        quota: parts[9],
+        booking_status: parts[10],
+        chart_state:
+          parts[10] === 'WL' || parts[10] === 'RAC'
+            ? 'CHART_PENDING'
+            : 'CHARTED',
+        paxSummary: parts[11],
+        total_fare: Number(parts[12]),
+        issued_at: new Date(Number(parts[13]) * 1000).toISOString(),
+        expires_at: new Date(Number(parts[14]) * 1000).toISOString(),
+        passengers: compactPax,
+        allotment: compactPax.map((p) => ({
+          bookingStatus: p.status,
+          currentStatus: p.status,
+        })),
+        paxCheckins: {},
+        state: 'ISSUED',
+      };
+    } else {
+      parsedTicket = ticketsById[ticketId] || {
+        id: ticketId,
+        ticket_type: parts[2],
+        pnr: parts[3],
+        train_number: parts[4],
+        journey_date: parts[5],
+        from_code: parts[6],
+        to_code: parts[7],
+        travel_class: parts[8],
+        quota: parts[9],
+        booking_status: parts[10],
+        paxSummary: parts[11],
+        total_fare: Number(parts[12]),
+        issued_at: new Date(Number(parts[13]) * 1000).toISOString(),
+        expires_at: new Date(Number(parts[14]) * 1000).toISOString(),
+        passengers: [],
+        allotment: [],
+        paxCheckins: {},
+        state: 'ISSUED',
+      };
+    }
   } else {
     parsedTicket = ticketsById[ticketId] || null;
     if (!parsedTicket) {
@@ -232,6 +314,7 @@ export async function verifyOffline({
       qrString: qrString || null,
       tteId,
       coach,
+      dutyTrainNumber,
       mode: 'OFFLINE_SYNC',
       scannedAt: nowIso,
       recheckConfirmed: false,
@@ -245,7 +328,219 @@ export async function verifyOffline({
     };
   }
 
+  if (dutyTrainNumber !== 'ALL') {
+    if (
+      parsedTicket.ticket_type === 'RESERVED' &&
+      parsedTicket.train_number !== dutyTrainNumber
+    ) {
+      await db.add('outbox', {
+        ticketId,
+        qrString: qrString || null,
+        tteId,
+        coach,
+        dutyTrainNumber,
+        mode: 'OFFLINE_SYNC',
+        scannedAt: nowIso,
+        recheckConfirmed: false,
+      });
+      return {
+        verdict: 'WRONG_TRAIN',
+        reason: `Wrong Train! Ticket is booked for Train ${parsedTicket.train_number}, but TTE is on duty on Train ${dutyTrainNumber}.`,
+        ticketId,
+        ticket: parsedTicket,
+        offline: true,
+      };
+    }
+
+    if (parsedTicket.ticket_type === 'PLATFORM') {
+      await db.add('outbox', {
+        ticketId,
+        qrString: qrString || null,
+        tteId,
+        coach,
+        dutyTrainNumber,
+        mode: 'OFFLINE_SYNC',
+        scannedAt: nowIso,
+        recheckConfirmed: false,
+      });
+      return {
+        verdict: 'WRONG_TRAIN',
+        reason: `Platform Ticket is valid only on station platforms, not onboard Train ${dutyTrainNumber}.`,
+        ticketId,
+        ticket: parsedTicket,
+        offline: true,
+      };
+    }
+  }
+
+  const firstAllot = parsedTicket.allotment?.[0] || {};
+  const origStatus = String(
+    firstAllot.bookingStatus || parsedTicket.booking_status || ''
+  );
+  const currStatus = String(
+    firstAllot.currentStatus || parsedTicket.passengers?.[0]?.status || origStatus
+  );
+  const isStillWaitlisted =
+    parsedTicket.ticket_type === 'RESERVED' &&
+    !currStatus.startsWith('CNF') &&
+    !currStatus.startsWith('RAC') &&
+    (currStatus.includes('WL') || parsedTicket.booking_status === 'WL');
+
+  if (isStillWaitlisted) {
+    const isPending = parsedTicket.chart_state !== 'CHARTED';
+    await db.add('outbox', {
+      ticketId,
+      qrString: qrString || null,
+      tteId,
+      coach,
+      dutyTrainNumber,
+      mode: 'OFFLINE_SYNC',
+      scannedAt: nowIso,
+      recheckConfirmed: false,
+    });
+    return {
+      verdict: isPending ? 'WAITLIST' : 'WL_DENIED',
+      reason: isPending
+        ? `Offline Waitlisted (${currStatus}) — Chart pending or manifest needs sync to check WL→CNF upgrade.`
+        : `Counter PRS stayed Waitlisted (${origStatus}) after Chart Preparation — NOT permitted in Reserved Coaches.`,
+      ticketId,
+      ticket: parsedTicket,
+      offline: true,
+    };
+  }
+
   const prevCheck = checkedInMap[ticketId];
+  const paxCount = parsedTicket.passengers?.length || 1;
+  const isMultiPaxReserved =
+    parsedTicket.ticket_type === 'RESERVED' && paxCount > 1;
+
+  if (isMultiPaxReserved) {
+    const paxCheckins = {
+      ...(parsedTicket.paxCheckins || {}),
+      ...(prevCheck?.paxCheckins || {}),
+    };
+    const boardedCount = Object.keys(paxCheckins).length;
+
+    if (!Array.isArray(passengerIndices)) {
+      if (boardedCount >= paxCount && !recheckConfirmed) {
+        await db.add('outbox', {
+          ticketId,
+          qrString: qrString || null,
+          tteId,
+          coach,
+          dutyTrainNumber,
+          mode: 'OFFLINE_SYNC',
+          scannedAt: nowIso,
+          recheckConfirmed: false,
+        });
+        return {
+          verdict: 'DUPLICATE',
+          reason: `All ${paxCount}/${paxCount} passengers already checked in offline/synced (Coach ${prevCheck?.checkedInCoach || coach} by ${prevCheck?.checkedInBy || tteId}).`,
+          ticketId,
+          ticket: { ...parsedTicket, paxCheckins },
+          offline: true,
+        };
+      }
+
+      if (boardedCount >= paxCount && recheckConfirmed) {
+        await db.add('outbox', {
+          ticketId,
+          qrString: qrString || null,
+          tteId,
+          coach,
+          dutyTrainNumber,
+          mode: 'OFFLINE_SYNC',
+          scannedAt: nowIso,
+          recheckConfirmed: true,
+        });
+        return {
+          verdict: 'VALID',
+          reason: `Offline Shift Re-Check confirmed for all ${paxCount} passengers.`,
+          ticketId,
+          ticket: { ...parsedTicket, paxCheckins },
+          offline: true,
+        };
+      }
+
+      return {
+        verdict: 'VALID',
+        pendingAttendance: true,
+        reason:
+          boardedCount === 0
+            ? `Authentic ${paxCount}-passenger ticket! Tick present passengers below to record boarding.`
+            : `${boardedCount}/${paxCount} passenger(s) boarded. Tick remaining passengers in Coach ${coach}.`,
+        ticketId,
+        ticket: { ...parsedTicket, paxCheckins },
+        offline: true,
+      };
+    }
+
+    const alreadyCheckedRequested = passengerIndices.filter(
+      (idx) => paxCheckins[String(idx)]
+    );
+    if (alreadyCheckedRequested.length > 0 && !recheckConfirmed) {
+      const firstIdx = alreadyCheckedRequested[0];
+      const prev = paxCheckins[String(firstIdx)];
+      const paxName = parsedTicket.passengers[firstIdx]?.name || `Pax #${firstIdx + 1}`;
+      await db.add('outbox', {
+        ticketId,
+        qrString: qrString || null,
+        tteId,
+        coach,
+        dutyTrainNumber,
+        passengerIndices,
+        mode: 'OFFLINE_SYNC',
+        scannedAt: nowIso,
+        recheckConfirmed: false,
+      });
+      return {
+        verdict: 'DUPLICATE',
+        reason: `Passenger ${paxName} was already boarded in Coach ${prev.coach} by ${prev.tteId}.`,
+        ticketId,
+        ticket: { ...parsedTicket, paxCheckins },
+        offline: true,
+      };
+    }
+
+    for (const idx of passengerIndices) {
+      if (idx >= 0 && idx < paxCount) {
+        paxCheckins[String(idx)] = {
+          checkedInAt: nowIso,
+          tteId,
+          coach,
+        };
+      }
+    }
+    const nextBoarded = Object.keys(paxCheckins).length;
+    const nextState = nextBoarded >= paxCount ? 'CHECKED_IN' : 'PARTIAL_CHECKIN';
+    checkedInMap[ticketId] = {
+      state: nextState,
+      checkedInAt: nowIso,
+      checkedInBy: tteId,
+      checkedInCoach: coach,
+      paxCheckins,
+    };
+    await db.put('manifest', checkedInMap, 'checkedInMap');
+    await db.add('outbox', {
+      ticketId,
+      qrString: qrString || null,
+      tteId,
+      coach,
+      dutyTrainNumber,
+      passengerIndices,
+      mode: 'OFFLINE_SYNC',
+      scannedAt: nowIso,
+      recheckConfirmed: false,
+    });
+    return {
+      verdict: 'VALID',
+      reason: `Offline attendance recorded: ${nextBoarded}/${paxCount} passenger(s) boarded (Coach ${coach}).`,
+      ticketId,
+      ticket: { ...parsedTicket, state: nextState, paxCheckins },
+      offline: true,
+    };
+  }
+
   if (prevCheck) {
     if (parsedTicket.ticket_type === 'SEASON') {
       await db.add('outbox', {
@@ -318,6 +613,7 @@ export async function verifyOffline({
     qrString: qrString || null,
     tteId,
     coach,
+    dutyTrainNumber,
     mode: 'OFFLINE_SYNC',
     scannedAt: nowIso,
     recheckConfirmed: false,
@@ -333,24 +629,28 @@ export async function verifyOffline({
   };
 }
 
-export async function flushOutboxToServer() {
+export async function flushOutboxToServer(trainNumber = 'ALL') {
   const db = await getDb();
   const events = await db.getAll('outbox');
   if (events.length === 0) {
     return { synced: 0, results: [] };
   }
 
-  const res = await fetch('/api/tickets/verify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ events }),
-  });
+  const res = await fetchWithTimeout(
+    '/api/tickets/verify',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events }),
+    },
+    4500
+  );
 
   if (!res.ok) {
     throw new Error(`Sync failed (HTTP ${res.status})`);
   }
   const data = await res.json();
   await db.clear('outbox');
-  await syncManifestFromServer();
+  await syncManifestFromServer(trainNumber);
   return data;
 }

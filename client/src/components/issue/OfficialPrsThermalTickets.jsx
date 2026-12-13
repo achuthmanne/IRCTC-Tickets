@@ -1,4 +1,4 @@
-import { STATIONS, CLASS_INFO } from '../../data/railwayData.js';
+import { STATIONS, CLASS_INFO, getStationGstInfo } from '../../data/railwayData.js';
 
 function stationOnlyName(code) {
   const found = STATIONS.find((s) => s.code === code);
@@ -119,7 +119,8 @@ function CounterTicketShell({
 
 /* ==================== 1. COUNTER PRS RESERVED TICKET (BLUE #232d8b) ==================== */
 export function OfficialPrsTicket({ ticket, qrDataUrl }) {
-  const ticketSerial = `AOB ${ticket.pnr.slice(0, 8)}`;
+  const gstInfo = getStationGstInfo(ticket.from_code);
+  const ticketSerial = `${gstInfo.zonePrefix} ${ticket.pnr.slice(0, 8)}`;
 
   return (
     <CounterTicketShell
@@ -132,7 +133,7 @@ export function OfficialPrsTicket({ ticket, qrDataUrl }) {
         <div>
           <p className="text-[10.5px] font-bold text-slate-600">PNR NO.</p>
           <p className="text-lg font-bold tracking-wide text-[#232d8b]">
-            {ticket.pnr.slice(0, 3)}-{ticket.pnr.slice(3)}
+            {ticket.pnr}
           </p>
         </div>
         <div className="text-right">
@@ -250,7 +251,8 @@ export function OfficialUtsThermalTicket({ ticket, qrDataUrl }) {
   const isPlatform = ticket.ticket_type === 'PLATFORM';
   const isSeason = ticket.ticket_type === 'SEASON';
   const pax = ticket.passengers?.[0] || { adults: 1, children: 0 };
-  const serial = `AOB ${ticket.pnr.replace(/\D/g, '').padStart(8, '0').slice(0, 8)}`;
+  const gstInfo = getStationGstInfo(ticket.from_code);
+  const serial = `${gstInfo.zonePrefix} ${ticket.pnr.replace(/\D/g, '').padStart(8, '0').slice(0, 8)}`;
 
   const categoryTitle = isPlatform
     ? 'PLATFORM TICKET'
@@ -410,8 +412,8 @@ export function OfficialUtsThermalTicket({ ticket, qrDataUrl }) {
       <div className="border-t border-slate-300 pt-2 flex items-center justify-between gap-2">
         <span className="text-[11px] font-semibold text-slate-600">
           {isSeason
-            ? 'UNLIMITED TRIPS · UNRESERVED ONLY · NON-TRANSFERABLE · GOVT ID MANDATORY'
-            : `PAY MODE: CASH · SAC: ${isPlatform ? '996411' : '996421'} · IR: 29AAAGM0289C1ZF`}
+            ? `UNLIMITED TRIPS · UNRESERVED ONLY · NON-TRANSFERABLE · GOVT ID MANDATORY · IR: ${gstInfo.gstin}`
+            : `PAY MODE: CASH · SAC: ${isPlatform ? '996411' : '996421'} · IR: ${gstInfo.gstin}`}
         </span>
         <span className="text-base font-bold text-black shrink-0">
           Rs. {Number(ticket.total_fare).toFixed(2)}

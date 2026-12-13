@@ -2,8 +2,6 @@ import { useState } from 'react';
 import {
   ShieldCheck,
   ChevronDown,
-  Wifi,
-  WifiOff,
   ArrowRight,
   UserCheck,
 } from 'lucide-react';
@@ -20,7 +18,7 @@ const PRESET_TTES = [
   {
     tteId: 'TTE-208',
     name: 'Priya Nair',
-    role: 'TTE · Relief Shift / Coach S4',
+    role: 'Relief TTE · Coach S4',
     trainNumber: '12728',
     coach: 'S4',
   },
@@ -40,7 +38,6 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
   const [name, setName] = useState('Ramesh Sharma');
   const [trainNumber, setTrainNumber] = useState('12728');
   const [coach, setCoach] = useState('B4');
-  const [startOffline, setStartOffline] = useState(false);
 
   const selectPreset = (p) => {
     setTteId(p.tteId);
@@ -56,33 +53,31 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
       name: name.trim() || 'On-Duty TTE',
       trainNumber,
       coach,
-      startOffline,
     });
   };
 
   return (
-    <div className="max-w-3xl mx-auto space-y-8">
+    <div className="max-w-3xl mx-auto">
       <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
-        {/* Card Header */}
-        <div className="px-6 py-4 bg-[#09323d] text-white flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="w-5 h-5 text-[#ea5e13]" />
-            <span className="text-sm font-bold tracking-wide">
-              HHT Duty Login · Indian Railways TTE Terminal
+        <div className="px-4 sm:px-6 py-3.5 bg-[#09323d] text-white flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldCheck className="w-4 h-4 text-[#ea5e13] shrink-0" />
+            <span className="text-xs sm:text-sm font-bold truncate">
+              HHT Duty Login
             </span>
           </div>
-          <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded bg-white/10 text-teal-100">
-            CRIS HHT SIMULATOR
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-white/10 text-teal-100 shrink-0">
+            TTE TERMINAL
           </span>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 sm:p-8 space-y-7">
-          {/* Quick Officer Presets (Helps Demo TTE-1 vs TTE-2 Conflict) */}
-          <div className="space-y-2.5">
-            <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Quick Officer Profile (or Customize Below)
+        <form onSubmit={handleSubmit} className="p-4 sm:p-7 space-y-5 sm:space-y-6">
+          {/* Quick Officer Presets */}
+          <div className="space-y-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Quick Officer Profile
             </p>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               {PRESET_TTES.map((p) => {
                 const active = tteId === p.tteId && coach === p.coach;
                 return (
@@ -90,7 +85,7 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
                     key={p.tteId}
                     type="button"
                     onClick={() => selectPreset(p)}
-                    className={`text-left p-3.5 rounded-lg border transition-colors cursor-pointer ${
+                    className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
                       active
                         ? 'border-[#0f4c5c] bg-[#f4faf9]'
                         : 'border-slate-200 bg-white hover:border-slate-300'
@@ -106,12 +101,10 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
                         }`}
                       />
                     </div>
-                    <p className="text-sm font-bold text-[#09323d] mt-1">
+                    <p className="text-sm font-bold text-[#09323d] mt-0.5">
                       {p.name}
                     </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
-                      {p.role}
-                    </p>
+                    <p className="text-[11px] text-slate-500">{p.role}</p>
                   </button>
                 );
               })}
@@ -119,8 +112,8 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
           </div>
 
           {/* Duty Credentials */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-            <div className="space-y-1.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1">
               <label className="block text-xs font-bold text-slate-600">
                 TTE Staff ID
               </label>
@@ -129,11 +122,11 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
                 value={tteId}
                 onChange={(e) => setTteId(e.target.value)}
                 required
-                className="w-full rounded-[4px] border border-slate-300 px-3.5 py-2.5 text-sm font-semibold text-[#09323d] focus:outline-none focus:border-[#0f4c5c]"
+                className="w-full rounded-[4px] border border-slate-300 px-3 py-2.5 text-sm font-semibold text-[#09323d] focus:outline-none focus:border-[#0f4c5c]"
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               <label className="block text-xs font-bold text-slate-600">
                 Officer Name
               </label>
@@ -142,40 +135,40 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
-                className="w-full rounded-[4px] border border-slate-300 px-3.5 py-2.5 text-sm font-medium text-[#09323d] focus:outline-none focus:border-[#0f4c5c]"
+                className="w-full rounded-[4px] border border-slate-300 px-3 py-2.5 text-sm font-medium text-[#09323d] focus:outline-none focus:border-[#0f4c5c]"
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               <label className="block text-xs font-bold text-slate-600">
-                Duty Train / Squad Scope
+                Duty Train
               </label>
               <div className="relative">
                 <select
                   value={trainNumber}
                   onChange={(e) => setTrainNumber(e.target.value)}
-                  className="w-full appearance-none rounded-[4px] border border-slate-300 bg-white pl-3.5 pr-10 py-2.5 text-sm font-semibold text-[#09323d] focus:outline-none focus:border-[#0f4c5c] cursor-pointer"
+                  className="w-full appearance-none rounded-[4px] border border-slate-300 bg-white pl-3 pr-9 py-2.5 text-sm font-semibold text-[#09323d] focus:outline-none focus:border-[#0f4c5c] cursor-pointer"
                 >
-                  <option value="ALL">All Trains · Station / General Squad</option>
+                  <option value="ALL">All Trains · Station Squad</option>
                   {TRAINS.map((t) => (
                     <option key={t.number} value={t.number}>
                       {t.number} — {t.name}
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               <label className="block text-xs font-bold text-slate-600">
-                Assigned Coach / Checkpoint
+                Assigned Coach
               </label>
               <div className="relative">
                 <select
                   value={coach}
                   onChange={(e) => setCoach(e.target.value)}
-                  className="w-full appearance-none rounded-[4px] border border-slate-300 bg-white pl-3.5 pr-10 py-2.5 text-sm font-semibold text-[#09323d] focus:outline-none focus:border-[#0f4c5c] cursor-pointer"
+                  className="w-full appearance-none rounded-[4px] border border-slate-300 bg-white pl-3 pr-9 py-2.5 text-sm font-semibold text-[#09323d] focus:outline-none focus:border-[#0f4c5c] cursor-pointer"
                 >
                   {COACHES.map((c) => (
                     <option key={c} value={c}>
@@ -183,48 +176,8 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
               </div>
-            </div>
-          </div>
-
-          {/* Initial Connectivity Mode */}
-          <div className="rounded-lg border border-slate-200 bg-[#f8fbfb] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-0.5">
-              <p className="text-sm font-bold text-[#09323d]">
-                Initial HHT Connectivity
-              </p>
-              <p className="text-xs text-slate-600">
-                Online login syncs the Ed25519 Public Key, active manifest, and
-                cancelled ticket list into local IndexedDB.
-              </p>
-            </div>
-
-            <div className="inline-flex rounded-[4px] border border-slate-300 bg-white p-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setStartOffline(false)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-semibold cursor-pointer ${
-                  !startOffline
-                    ? 'bg-[#0f4c5c] text-white'
-                    : 'text-slate-600'
-                }`}
-              >
-                <Wifi className="w-3.5 h-3.5" />
-                Online Sync
-              </button>
-              <button
-                type="button"
-                onClick={() => setStartOffline(true)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[3px] text-xs font-semibold cursor-pointer ${
-                  startOffline
-                    ? 'bg-[#ea5e13] text-white'
-                    : 'text-slate-600'
-                }`}
-              >
-                <WifiOff className="w-3.5 h-3.5" />
-                Offline Cache
-              </button>
             </div>
           </div>
 
@@ -234,16 +187,14 @@ export default function TteLoginPanel({ onLogin, loading, error }) {
             </p>
           )}
 
-          <div className="flex justify-end pt-2 border-t border-slate-100">
-            <button
-              type="submit"
-              disabled={loading}
-              className="inline-flex items-center gap-2.5 px-7 py-3.5 rounded-[4px] bg-[#ea5e13] hover:bg-[#cf510e] disabled:opacity-50 text-white text-sm font-semibold transition-colors cursor-pointer"
-            >
-              {loading ? 'Syncing HHT & Signing Key...' : 'Start TTE Duty'}
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full sm:w-auto sm:ml-auto flex items-center justify-center gap-2 px-6 py-3.5 rounded-[4px] bg-[#ea5e13] hover:bg-[#cf510e] disabled:opacity-50 text-white text-sm font-semibold transition-colors cursor-pointer"
+          >
+            {loading ? 'Syncing HHT & Signing Key...' : 'Start TTE Duty'}
+            <ArrowRight className="w-4 h-4" />
+          </button>
         </form>
       </div>
     </div>

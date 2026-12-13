@@ -3,14 +3,7 @@ import Navbar from './components/Navbar.jsx';
 import LandingPage from './pages/LandingPage.jsx';
 import IssuePage from './pages/IssuePage.jsx';
 import TtePage from './pages/TtePage.jsx';
-
-function PhasePlaceholder({ label }) {
-  return (
-    <main className="max-w-7xl mx-auto px-6 sm:px-10 py-20 text-center">
-      <p className="text-base font-medium text-slate-500">{label}</p>
-    </main>
-  );
-}
+import CentralPage from './pages/CentralPage.jsx';
 
 export default function App() {
   const { pathname } = useLocation();
@@ -23,7 +16,7 @@ export default function App() {
         <Route path="/" element={<LandingPage />} />
         <Route path="/issue" element={<IssuePage />} />
         <Route path="/tte" element={<TtePage />} />
-        <Route path="/central" element={<PhasePlaceholder label="Phase 3 · Central Audit Hub (Coming Next)" />} />
+        <Route path="/central" element={<CentralPage />} />
       </Routes>
     </div>
   );

@@ -239,29 +239,46 @@ export default function Step2RouteTrain({
               </span>
             </div>
 
-            {/* Booking Status Selector (CNF / RAC / Current Booking) */}
-            <div className="flex items-center gap-2">
+            {/* Booking Status / Availability Mode Selector */}
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-semibold text-slate-500">
-                Chart Status:
+                Availability Mode:
               </span>
-              {['CNF', 'RAC', 'CURR_AVBL'].map((st) => (
+              {[
+                { id: 'AUTO', label: 'Auto (Random IRCTC)' },
+                { id: 'CNF', label: 'Confirmed (CNF)' },
+                { id: 'RAC', label: 'RAC' },
+                { id: 'WL', label: 'Waitlist (WL)' },
+                { id: 'CURR_AVBL', label: 'Current Booking' },
+              ].map((st) => (
                 <button
-                  key={st}
+                  key={st.id}
                   type="button"
                   onClick={() =>
-                    setBooking((prev) => ({ ...prev, bookingStatus: st }))
+                    setBooking((prev) => ({ ...prev, bookingStatus: st.id }))
                   }
                   className={`px-3 py-1 rounded-[4px] text-xs font-semibold border transition-colors cursor-pointer ${
-                    bookingStatus === st
+                    bookingStatus === st.id
                       ? 'bg-[#0f4c5c] border-[#0f4c5c] text-white'
                       : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
                   }`}
                 >
-                  {st === 'CURR_AVBL' ? 'Current Booking' : st}
+                  {st.label}
                 </button>
               ))}
             </div>
           </div>
+
+          {bookingStatus === 'AUTO' && (
+            <p className="text-xs text-[#0f4c5c] bg-[#f4faf9] border border-[#0f4c5c]/20 rounded px-3.5 py-2">
+              Live PRS simulation: automatically allots a random coach &amp; berth (CNF), RAC, or Waitlist (GNWL/TQWL) just like real Indian Railways booking.
+            </p>
+          )}
+          {bookingStatus === 'WL' && (
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-3.5 py-2">
+              Issues a Waitlist (WL) ticket with QR signed now &mdash; test scanning before charting, then run Chart Preparation (WL → CNF or No Berth) to verify same-QR real-time updates.
+            </p>
+          )}
 
           {/* Train List */}
           <div className="space-y-4">

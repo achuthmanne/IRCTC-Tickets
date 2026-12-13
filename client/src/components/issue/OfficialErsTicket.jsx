@@ -1,4 +1,10 @@
-import { STATIONS, CLASS_INFO } from '../../data/railwayData.js';
+import {
+  STATIONS,
+  CLASS_INFO,
+  getStationGstInfo,
+  getIrctcConvenienceFee,
+  isAcClass,
+} from '../../data/railwayData.js';
 
 const MONTHS = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -64,6 +70,14 @@ const OFFICIAL_INSTRUCTIONS = [
   'Keep the Ticket Verification Code printed below the QR code preserved and readable throughout the journey. In case the QR code is damaged, crumpled, or unreadable during inspection, present this Verification Code directly to the TTE for instant authentication.',
 ];
 
+function addIsoDays(isoDate, days) {
+  if (!isoDate) return isoDate;
+  const d = new Date(`${isoDate.slice(0, 10)}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return isoDate;
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 export default function OfficialErsTicket({
   ticket,
   qrDataUrl,
@@ -73,18 +87,25 @@ export default function OfficialErsTicket({
   const fromFull = stationUpper(ticket.from_code);
   const toFull = stationUpper(ticket.to_code);
   const startDateFmt = formatIrctcDate(ticket.journey_date);
+  const arrivalIso =
+    trainArr < trainDep
+      ? addIsoDays(ticket.journey_date, 1)
+      : ticket.journey_date;
+  const arrivalDateFmt = formatIrctcDate(arrivalIso);
   const bookingDateFmt = formatIrctcDateTime(ticket.issued_at);
   const classFull = (
     CLASS_INFO[ticket.travel_class]?.label || ticket.travel_class
   ).toUpperCase();
 
+  const gstInfo = getStationGstInfo(ticket.from_code);
   const totalFare = Number(ticket.total_fare);
-  const convFee = 18.0;
+  const convFee = getIrctcConvenienceFee(ticket.travel_class);
   const insurance = 0.45;
   const ticketFare = Math.max(0, totalFare - convFee - insurance);
-  const taxable = Math.round(ticketFare / 1.05);
-  const cgst = ((ticketFare - taxable) / 2).toFixed(2);
-  const totalTax = (ticketFare - taxable).toFixed(2);
+  const acTaxable = isAcClass(ticket.travel_class);
+  const taxable = acTaxable ? Math.round(ticketFare / 1.05) : 0;
+  const halfTax = acTaxable ? ((ticketFare - taxable) / 2).toFixed(2) : '0.00';
+  const totalTax = acTaxable ? (ticketFare - taxable).toFixed(2) : '0.00';
 
   return (
     <div
@@ -178,7 +199,7 @@ export default function OfficialErsTicket({
           <p className="text-[11.5px] font-bold text-black">To</p>
           <p className="text-[12.5px] font-normal text-black">{toFull}</p>
           <p className="text-[11.5px] text-black">
-            Arrival* {trainArr} {startDateFmt}
+            Arrival* {trainArr} {arrivalDateFmt}
           </p>
         </div>
       </div>
@@ -238,6 +259,7 @@ export default function OfficialErsTicket({
           <tbody>
             {ticket.passengers.map((p, idx) => {
               const allot = ticket.allotment[idx];
+              const bookingStr = allot?.bookingStatus || p.status || 'CNF';
               const statusStr = allot?.currentStatus || p.status || 'CNF';
               return (
                 <tr key={idx} className="text-black">
@@ -246,7 +268,7 @@ export default function OfficialErsTicket({
                   <td className="py-1 pr-3">{p.age}</td>
                   <td className="py-1 pr-3">{p.gender}</td>
                   <td className="py-1 pr-3">N/A</td>
-                  <td className="py-1 pr-3">{statusStr}</td>
+                  <td className="py-1 pr-3">{bookingStr}</td>
                   <td className="py-1">{statusStr}</td>
                 </tr>
               );
@@ -345,17 +367,17 @@ export default function OfficialErsTicket({
           <span>Invoice Number:</span>
           <span>{ticket.invoice_number}</span>
           <span>Address:</span>
-          <span>Indian Railways New Delhi</span>
+          <span>{gstInfo.supplierAddress}</span>
 
-          <span className="col-span-4 font-bold pt-0.5">
+          <span className="col-span-2 sm:col-span-4 font-bold pt-0.5">
             Supplier Information:
           </span>
           <span>SAC Code:</span>
           <span>996421</span>
           <span>GSTIN:</span>
-          <span>07AAAGM0289C1ZL</span>
+          <span>{gstInfo.gstin}</span>
 
-          <span className="col-span-4 font-bold pt-0.5">
+          <span className="col-span-2 sm:col-span-4 font-bold pt-0.5">
             Recipient Information:
           </span>
           <span>GSTIN:</span>
@@ -365,17 +387,20 @@ export default function OfficialErsTicket({
 
           <span>Taxable Value:</span>
           <span>{taxable}</span>
-          <span>CGST (2.5%) / SGST (2.5%):</span>
+          <span>CGST ({acTaxable ? '2.5%' : '0%'}) / SGST ({acTaxable ? '2.5%' : '0%'}):</span>
           <span>
-            {cgst} / {cgst}
+            {halfTax} / {halfTax}
           </span>
 
-          <span>IGST (5.0%):</span>
+          <span>IGST ({acTaxable ? '5.0%' : '0%'}):</span>
           <span>0.0</span>
           <span className="font-bold">Total Tax:</span>
           <span className="font-bold">{totalTax}</span>
         </div>
-        <p>Place of Supply: Delhi(7) &nbsp;&nbsp;&nbsp; State Name/Code of Supplier:Delhi/DL</p>
+        <p>
+          Place of Supply: {gstInfo.stateName}({gstInfo.stateCode}) &nbsp;&nbsp;&nbsp;
+          State Name/Code of Supplier:{gstInfo.stateName}/{gstInfo.stateAlpha}
+        </p>
       </div>
 
       {/* ==================== PAGE 2 OFFICIAL INSTRUCTIONS & CUSTOMER CARE ==================== */}

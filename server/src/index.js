@@ -20,18 +20,18 @@ const PORT = process.env.PORT || 4000;
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
-const COACH_PREFIX = {
-  '1A': 'H1',
-  '2A': 'A2',
-  '3A': 'B4',
-  '3E': 'M1',
-  SL: 'S4',
-  CC: 'C2',
-  EC: 'E1',
-  '2S': 'D3',
-  II: 'GEN',
-  FC: 'FC',
-  PLT: 'PLT',
+const COACH_POOLS = {
+  '1A': ['H1', 'HA1'],
+  '2A': ['A1', 'A2', 'A3'],
+  '3A': ['B1', 'B2', 'B3', 'B4', 'B5', 'B6'],
+  '3E': ['M1', 'M2', 'M3'],
+  SL: ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7'],
+  CC: ['C1', 'C2', 'C3'],
+  EC: ['E1', 'E2'],
+  '2S': ['D1', 'D2', 'D3', 'D4'],
+  II: ['GEN'],
+  FC: ['FC'],
+  PLT: ['PLT'],
 };
 
 const BERTH_NAMES = {
@@ -43,26 +43,29 @@ const BERTH_NAMES = {
   NP: 'LOWER',
 };
 
-function computeAllotment(booking) {
-  if (booking.ticketType !== 'RESERVED') {
-    return [];
-  }
-  const coach = COACH_PREFIX[booking.travelClass] || 'B2';
-  const startSeat = crypto.randomInt(8, 56);
-  const statusPrefix = booking.bookingStatus === 'RAC' ? 'RAC' : 'CNF';
-  const isChair = ['CC', 'EC', '2S'].includes(booking.travelClass);
+function pickRandomCoach(travelClass) {
+  const pool = COACH_POOLS[travelClass] || ['B2'];
+  return pool[crypto.randomInt(0, pool.length)];
+}
 
-  return (booking.passengers || []).map((p, idx) => {
-    const seatNo = startSeat + idx;
+function allocateConfirmedBerths(travelClass, passengers = []) {
+  const coach = pickRandomCoach(travelClass);
+  const startSeat = crypto.randomInt(4, 65);
+  const isChair = ['CC', 'EC', '2S'].includes(travelClass);
+  const isAcFirst = travelClass === '1A' || travelClass === '2A';
+  const fallbackBerths = isAcFirst
+    ? ['LOWER', 'UPPER', 'SIDE LOWER', 'SIDE UPPER']
+    : ['LOWER', 'MIDDLE', 'UPPER', 'SIDE LOWER', 'SIDE UPPER'];
+
+  return passengers.map((p, idx) => {
+    const seatNo = Math.min(72, startSeat + idx);
     const berth = isChair
       ? seatNo % 3 === 0
         ? 'WINDOW'
         : 'AISLE'
-      : BERTH_NAMES[p.berthPref] || ['LOWER', 'MIDDLE', 'UPPER'][seatNo % 3];
-    const display =
-      statusPrefix === 'RAC'
-        ? `RAC/${seatNo}/${coach}/${seatNo}`
-        : `CNF/${coach}/${seatNo}/${berth}`;
+      : BERTH_NAMES[p.berthPref && p.berthPref !== 'NP' ? p.berthPref : ''] ||
+        fallbackBerths[(seatNo + idx) % fallbackBerths.length];
+    const display = `CNF/${coach}/${seatNo}/${berth}`;
     return {
       coach,
       seatNo,
@@ -71,6 +74,71 @@ function computeAllotment(booking) {
       currentStatus: display,
     };
   });
+}
+
+function computeAllotment(booking) {
+  if (booking.ticketType !== 'RESERVED') {
+    return {
+      resolvedStatus: booking.bookingStatus || 'CNF',
+      chartState: 'CHARTED',
+      allotment: [],
+    };
+  }
+
+  let requestedStatus = booking.bookingStatus || 'AUTO';
+  if (requestedStatus === 'AUTO') {
+    const roll = crypto.randomInt(0, 100);
+    requestedStatus = roll < 55 ? 'CNF' : roll < 75 ? 'RAC' : 'WL';
+  }
+
+  const passengers = booking.passengers || [];
+
+  if (requestedStatus === 'CNF' || requestedStatus === 'CURR_AVBL') {
+    const allotment = allocateConfirmedBerths(booking.travelClass, passengers);
+    return {
+      resolvedStatus: requestedStatus,
+      chartState: 'CHARTED',
+      allotment,
+    };
+  }
+
+  if (requestedStatus === 'RAC') {
+    const racStart = crypto.randomInt(2, 24);
+    const allotment = passengers.map((_, idx) => {
+      const display = `RAC/${racStart + idx}`;
+      return {
+        coach: '',
+        seatNo: '',
+        berth: '',
+        bookingStatus: display,
+        currentStatus: display,
+      };
+    });
+    return {
+      resolvedStatus: 'RAC',
+      chartState: 'CHART_PENDING',
+      allotment,
+    };
+  }
+
+  const wlPrefix =
+    booking.quota === 'TQ' || booking.quota === 'PT' ? 'TQWL' : 'GNWL';
+  const wlStart = crypto.randomInt(1, 26);
+  const allotment = passengers.map((_, idx) => {
+    const display = `${wlPrefix}/${wlStart + idx}`;
+    return {
+      coach: '',
+      seatNo: '',
+      berth: '',
+      bookingStatus: display,
+      currentStatus: display,
+    };
+  });
+  return {
+    resolvedStatus: 'WL',
+    chartState: 'CHART_PENDING',
+    allotment,
+  };
 }
 
 function computeExpiryIso(booking, issuedDate) {
@@ -103,6 +171,7 @@ function formatRowTicket(row) {
     ...row,
     passengers: JSON.parse(row.passengers_json),
     allotment: JSON.parse(row.allotment_json),
+    paxCheckins: JSON.parse(row.pax_checkins_json || '{}'),
   };
 }
 
@@ -195,7 +264,11 @@ app.post('/api/tickets/issue', async (req, res) => {
     const issuedAt = issuedDate.toISOString();
     const expiresAt = computeExpiryIso(b, issuedDate);
 
-    const allotment = computeAllotment({ ...b, ticketType, travelClass });
+    const { resolvedStatus, chartState, allotment } = computeAllotment({
+      ...b,
+      ticketType,
+      travelClass,
+    });
     const paxList =
       ticketType === 'RESERVED'
         ? (b.passengers || []).map((p, i) => ({
@@ -212,9 +285,10 @@ app.post('/api/tickets/issue', async (req, res) => {
     const paxSummary =
       ticketType === 'RESERVED'
         ? paxList
-            .map(
-              (p) =>
-                `${p.name.trim().toUpperCase().slice(0, 18)}:${p.age}${p.gender}:${p.coach}-${p.seatNo}`
+            .map((p) =>
+              p.coach
+                ? `${p.name.trim().toUpperCase().slice(0, 18)}:${p.age}${p.gender}:${p.coach}-${p.seatNo}`
+                : `${p.name.trim().toUpperCase().slice(0, 18)}:${p.age}${p.gender}:${p.status}`
             )
             .join(',')
         : ticketType === 'SEASON'
@@ -234,7 +308,7 @@ app.post('/api/tickets/issue', async (req, res) => {
       quota: ticketType === 'RESERVED' ? b.quota || 'GN' : '-',
       bookingStatus:
         ticketType === 'RESERVED'
-          ? b.bookingStatus || 'CNF'
+          ? resolvedStatus
           : ticketType === 'SEASON'
           ? b.seasonDuration || 'MONTHLY'
           : b.utsJourneyType || 'SINGLE',
@@ -249,9 +323,9 @@ app.post('/api/tickets/issue', async (req, res) => {
     const guillocheSeed = createGuillocheSeed(id, signature);
 
     const qrDataUrl = await QRCode.toDataURL(fullQrString, {
-      errorCorrectionLevel: 'Q',
-      margin: 3,
-      width: 340,
+      errorCorrectionLevel: 'M',
+      margin: 4,
+      width: 380,
       color: {
         dark: '#000000',
         light: '#ffffff',
@@ -267,14 +341,14 @@ app.post('/api/tickets/issue', async (req, res) => {
         from_code, to_code, journey_date, travel_class, booking_status,
         uts_train_type, uts_journey_type, via_station, season_duration,
         distance_km, total_fare, transaction_id, invoice_number,
-        passengers_json, allotment_json, qr_payload, qr_signature,
+        passengers_json, allotment_json, chart_state, qr_payload, qr_signature,
         guilloche_seed, state, issued_at, expires_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
         ?, 'ISSUED', ?, ?
       )
     `);
@@ -291,7 +365,7 @@ app.post('/api/tickets/issue', async (req, res) => {
       toCode,
       b.journeyDate || issuedAt.slice(0, 10),
       travelClass,
-      ticketType === 'RESERVED' ? b.bookingStatus || 'CNF' : null,
+      ticketType === 'RESERVED' ? resolvedStatus : null,
       ticketType === 'GENERAL' ? b.utsTrainType || 'MAIL_EXP' : null,
       ticketType === 'GENERAL' ? b.utsJourneyType || 'SINGLE' : null,
       ticketType === 'GENERAL' ? b.viaStation || 'DIRECT' : null,
@@ -302,6 +376,7 @@ app.post('/api/tickets/issue', async (req, res) => {
       invoiceNumber,
       JSON.stringify(paxList),
       JSON.stringify(allotment),
+      chartState,
       fullQrString,
       signature,
       guillocheSeed,
@@ -338,9 +413,9 @@ app.get('/api/tickets/:id', async (req, res) => {
     .prepare('SELECT * FROM scan_events WHERE ticket_id = ? ORDER BY scanned_at DESC')
     .all(id);
   const qrDataUrl = await QRCode.toDataURL(row.qr_payload, {
-    errorCorrectionLevel: 'Q',
-    margin: 3,
-    width: 340,
+    errorCorrectionLevel: 'M',
+    margin: 4,
+    width: 380,
   });
   res.json({ ticket: formatRowTicket(row), scans, qrDataUrl });
 });
@@ -361,10 +436,167 @@ app.post('/api/tickets/revoke', (req, res) => {
   res.json({ ticket: formatRowTicket(updated) });
 });
 
-app.get('/api/tte/manifest', (_req, res) => {
-  const rows = db
-    .prepare('SELECT * FROM tickets ORDER BY issued_at DESC LIMIT 500')
-    .all();
+function applyChartPreparation(row, requestedOutcome = 'AUTO') {
+  const now = new Date().toISOString();
+  const passengers = JSON.parse(row.passengers_json || '[]');
+  const prevAllotment = JSON.parse(row.allotment_json || '[]');
+
+  let confirm = false;
+  if (requestedOutcome === 'CONFIRM') {
+    confirm = true;
+  } else if (requestedOutcome === 'NO_BERTH') {
+    confirm = false;
+  } else {
+    confirm =
+      row.booking_status === 'RAC'
+        ? crypto.randomInt(0, 100) < 90
+        : crypto.randomInt(0, 100) < 65;
+  }
+
+  if (confirm) {
+    const fresh = allocateConfirmedBerths(row.travel_class, passengers);
+    const nextAllotment = passengers.map((p, idx) => ({
+      coach: fresh[idx]?.coach || '',
+      seatNo: fresh[idx]?.seatNo || '',
+      berth: fresh[idx]?.berth || '',
+      bookingStatus:
+        prevAllotment[idx]?.bookingStatus ||
+        p.status ||
+        row.booking_status ||
+        'WL',
+      currentStatus: fresh[idx]?.currentStatus || 'CNF',
+    }));
+    const nextPassengers = passengers.map((p, idx) => ({
+      ...p,
+      coach: nextAllotment[idx].coach,
+      seatNo: nextAllotment[idx].seatNo,
+      berth: nextAllotment[idx].berth,
+      status: nextAllotment[idx].currentStatus,
+    }));
+
+    db.prepare(
+      `UPDATE tickets
+       SET chart_state = 'CHARTED', passengers_json = ?, allotment_json = ?
+       WHERE id = ?`
+    ).run(
+      JSON.stringify(nextPassengers),
+      JSON.stringify(nextAllotment),
+      row.id
+    );
+  } else if (row.booking_status === 'RAC') {
+    const racCoach = pickRandomCoach(row.travel_class);
+    const racSeat = crypto.randomInt(7, 63);
+    const nextAllotment = passengers.map((p, idx) => ({
+      coach: racCoach,
+      seatNo: racSeat + (idx % 2 === 0 ? 0 : 8),
+      berth: 'SIDE LOWER',
+      bookingStatus: prevAllotment[idx]?.bookingStatus || p.status || 'RAC',
+      currentStatus: `RAC/${racCoach}/${racSeat}/SIDE LOWER`,
+    }));
+    const nextPassengers = passengers.map((p, idx) => ({
+      ...p,
+      coach: nextAllotment[idx].coach,
+      seatNo: nextAllotment[idx].seatNo,
+      berth: 'SIDE LOWER',
+      status: nextAllotment[idx].currentStatus,
+    }));
+    db.prepare(
+      `UPDATE tickets
+       SET chart_state = 'CHARTED', passengers_json = ?, allotment_json = ?
+       WHERE id = ?`
+    ).run(
+      JSON.stringify(nextPassengers),
+      JSON.stringify(nextAllotment),
+      row.id
+    );
+  } else if (row.print_mode === 'ERS') {
+    const nextAllotment = prevAllotment.map((a) => ({
+      ...a,
+      currentStatus: 'CAN/WL',
+    }));
+    const nextPassengers = passengers.map((p) => ({
+      ...p,
+      status: 'CAN/WL',
+    }));
+    db.prepare(
+      `UPDATE tickets
+       SET state = 'CANCELLED', cancelled_at = ?, chart_state = 'CHARTED',
+           passengers_json = ?, allotment_json = ?
+       WHERE id = ?`
+    ).run(now, JSON.stringify(nextPassengers), JSON.stringify(nextAllotment), row.id);
+  } else {
+    const nextAllotment = prevAllotment.map((a) => ({
+      ...a,
+      currentStatus: `${a.bookingStatus || 'WL'} (NO BERTH)`,
+    }));
+    const nextPassengers = passengers.map((p, idx) => ({
+      ...p,
+      status: nextAllotment[idx]?.currentStatus || 'WL',
+    }));
+    db.prepare(
+      `UPDATE tickets
+       SET chart_state = 'CHARTED', passengers_json = ?, allotment_json = ?
+       WHERE id = ?`
+    ).run(JSON.stringify(nextPassengers), JSON.stringify(nextAllotment), row.id);
+  }
+
+  return formatRowTicket(
+    db.prepare('SELECT * FROM tickets WHERE id = ?').get(row.id)
+  );
+}
+
+app.post('/api/tickets/chart-prepare', (req, res) => {
+  const ticketId = String(req.body?.ticketId || '').trim().toUpperCase();
+  const trainNumber = String(req.body?.trainNumber || '').trim();
+  const outcome = String(req.body?.outcome || 'AUTO').trim().toUpperCase();
+
+  if (ticketId) {
+    const row = db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId);
+    if (!row) return res.status(404).json({ error: 'Ticket not found' });
+    if (row.state === 'CANCELLED') {
+      return res.status(400).json({ error: 'Ticket is already cancelled' });
+    }
+    const updated = applyChartPreparation(row, outcome);
+    return res.json({ ticket: updated, updatedCount: 1 });
+  }
+
+  const pendingRows = trainNumber
+    ? db
+        .prepare(
+          `SELECT * FROM tickets
+           WHERE chart_state = 'CHART_PENDING' AND state != 'CANCELLED' AND train_number = ?`
+        )
+        .all(trainNumber)
+    : db
+        .prepare(
+          `SELECT * FROM tickets
+           WHERE chart_state = 'CHART_PENDING' AND state != 'CANCELLED'`
+        )
+        .all();
+
+  const updatedTickets = pendingRows.map((r) => applyChartPreparation(r, outcome));
+  return res.json({
+    updatedCount: updatedTickets.length,
+    tickets: updatedTickets,
+  });
+});
+
+app.get('/api/tte/manifest', (req, res) => {
+  const trainNumber = String(req.query.trainNumber || 'ALL').trim();
+
+  const rows =
+    trainNumber && trainNumber !== 'ALL'
+      ? db
+          .prepare(
+            `SELECT * FROM tickets
+             WHERE (ticket_type = 'RESERVED' AND train_number = ?)
+                OR ticket_type IN ('GENERAL', 'SEASON')
+             ORDER BY issued_at DESC LIMIT 500`
+          )
+          .all(trainNumber)
+      : db
+          .prepare('SELECT * FROM tickets ORDER BY issued_at DESC LIMIT 500')
+          .all();
 
   const cancelledIds = [];
   const checkedInMap = {};
@@ -376,18 +608,20 @@ app.get('/api/tte/manifest', (_req, res) => {
     if (r.state === 'CANCELLED') {
       cancelledIds.push(r.id);
     }
-    if (r.state === 'CHECKED_IN' || r.state === 'CONFLICT') {
+    if (r.state === 'CHECKED_IN' || r.state === 'PARTIAL_CHECKIN' || r.state === 'CONFLICT') {
       checkedInMap[r.id] = {
         state: r.state,
         checkedInAt: r.checked_in_at,
         checkedInBy: r.checked_in_by,
         checkedInCoach: r.checked_in_coach,
+        paxCheckins: formatted.paxCheckins,
       };
     }
   }
 
   res.json({
     ...getPublicKeyInfo(),
+    trainNumber,
     serverTime: new Date().toISOString(),
     cancelledIds,
     checkedInMap,
@@ -400,9 +634,13 @@ function processSingleVerification(evt) {
   const now = new Date().toISOString();
   const tteId = String(evt.tteId || 'TTE-104');
   const coach = String(evt.coach || 'S4');
+  const dutyTrainNumber = String(evt.dutyTrainNumber || 'ALL').trim();
   const mode = evt.mode === 'OFFLINE_SYNC' ? 'OFFLINE_SYNC' : 'ONLINE';
   const scannedAt = evt.scannedAt || now;
   const recheckConfirmed = Boolean(evt.recheckConfirmed);
+  const passengerIndices = Array.isArray(evt.passengerIndices)
+    ? evt.passengerIndices.map(Number).filter((n) => Number.isInteger(n) && n >= 0)
+    : null;
 
   let ticketId = String(evt.ticketId || '').trim().toUpperCase();
   let signatureValid = true;
@@ -467,14 +705,28 @@ function processSingleVerification(evt) {
   const ticket = formatRowTicket(row);
 
   if (row.state === 'CANCELLED') {
+    const isWlAutoCancelled =
+      ticket.allotment?.[0]?.currentStatus === 'CAN/WL';
     db.prepare(
       `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
-       VALUES (?, ?, ?, ?, 'CANCELLED', 'Attempted travel on cancelled/refunded ticket', ?, ?)`
-    ).run(ticketId, tteId, coach, mode, scannedAt, now);
+       VALUES (?, ?, ?, ?, 'CANCELLED', ?, ?, ?)`
+    ).run(
+      ticketId,
+      tteId,
+      coach,
+      mode,
+      isWlAutoCancelled
+        ? 'Chart prepared: Waitlisted E-Ticket auto-cancelled/refunded'
+        : 'Attempted travel on cancelled/refunded ticket',
+      scannedAt,
+      now
+    );
 
     return {
       verdict: 'CANCELLED',
-      reason: `Ticket was cancelled on ${row.cancelled_at}. Refunded ticket cannot be used.`,
+      reason: isWlAutoCancelled
+        ? 'Chart Prepared — Online Waitlist E-Ticket stayed WL and was automatically cancelled & refunded. Boarding NOT allowed.'
+        : `Ticket was cancelled on ${row.cancelled_at}. Refunded ticket cannot be used.`,
       ticketId,
       ticket,
     };
@@ -491,6 +743,258 @@ function processSingleVerification(evt) {
       reason: `Validity expired at ${row.expires_at}.`,
       ticketId,
       ticket,
+    };
+  }
+
+  if (dutyTrainNumber !== 'ALL') {
+    if (row.ticket_type === 'RESERVED' && row.train_number !== dutyTrainNumber) {
+      db.prepare(
+        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+         VALUES (?, ?, ?, ?, 'WRONG_TRAIN', ?, ?, ?)`
+      ).run(
+        ticketId,
+        tteId,
+        coach,
+        mode,
+        `Ticket is for Train ${row.train_number}, scanned on Train ${dutyTrainNumber}`,
+        scannedAt,
+        now
+      );
+
+      return {
+        verdict: 'WRONG_TRAIN',
+        reason: `Wrong Train! Ticket is booked for Train ${row.train_number} (${row.train_name}), but TTE is on duty on Train ${dutyTrainNumber}.`,
+        ticketId,
+        ticket,
+      };
+    }
+
+    if (row.ticket_type === 'PLATFORM') {
+      db.prepare(
+        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+         VALUES (?, ?, ?, ?, 'WRONG_TRAIN', ?, ?, ?)`
+      ).run(
+        ticketId,
+        tteId,
+        coach,
+        mode,
+        `Platform ticket scanned onboard Train ${dutyTrainNumber}`,
+        scannedAt,
+        now
+      );
+
+      return {
+        verdict: 'WRONG_TRAIN',
+        reason: `Platform Ticket is valid only on station platforms, not onboard Train ${dutyTrainNumber}.`,
+        ticketId,
+        ticket,
+      };
+    }
+  }
+
+  const firstAllot = ticket.allotment?.[0] || {};
+  const origStatus = String(firstAllot.bookingStatus || row.booking_status || '');
+  const currStatus = String(firstAllot.currentStatus || origStatus);
+  const isStillWaitlisted =
+    row.ticket_type === 'RESERVED' &&
+    !currStatus.startsWith('CNF') &&
+    !currStatus.startsWith('RAC') &&
+    (currStatus.includes('WL') || row.booking_status === 'WL');
+
+  if (isStillWaitlisted) {
+    if (row.chart_state === 'CHART_PENDING') {
+      db.prepare(
+        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+         VALUES (?, ?, ?, ?, 'WAITLIST', ?, ?, ?)`
+      ).run(
+        ticketId,
+        tteId,
+        coach,
+        mode,
+        `Waitlisted (${currStatus}) — Chart preparation pending`,
+        scannedAt,
+        now
+      );
+
+      return {
+        verdict: 'WAITLIST',
+        reason: `Waitlisted (${currStatus}) — Chart not yet prepared. Coach & berth pending until final charting.`,
+        ticketId,
+        ticket,
+      };
+    }
+
+    db.prepare(
+      `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+       VALUES (?, ?, ?, ?, 'WL_DENIED', ?, ?, ?)`
+    ).run(
+      ticketId,
+      tteId,
+      coach,
+      mode,
+      `Counter PRS ${origStatus} stayed WL after charting — denied in Reserved Coach ${coach}`,
+      scannedAt,
+      now
+    );
+
+    return {
+      verdict: 'WL_DENIED',
+      reason: `Counter PRS stayed Waitlisted (${origStatus}) after Chart Preparation — NOT permitted in Reserved Coaches (move to General/Unreserved).`,
+      ticketId,
+      ticket,
+    };
+  }
+
+  const paxCount = ticket.passengers?.length || 1;
+  const isMultiPaxReserved = row.ticket_type === 'RESERVED' && paxCount > 1;
+  const paxCheckins = { ...(ticket.paxCheckins || {}) };
+
+  if (isMultiPaxReserved) {
+    const boardedCount = Object.keys(paxCheckins).length;
+
+    // Step A: Initial QR/ID scan without passengerIndices yet
+    if (!passengerIndices) {
+      if (boardedCount >= paxCount && !recheckConfirmed) {
+        const diffCoachOrTte =
+          row.checked_in_coach !== coach || row.checked_in_by !== tteId;
+        if (diffCoachOrTte) {
+          db.prepare(`UPDATE tickets SET state = 'CONFLICT' WHERE id = ?`).run(
+            ticketId
+          );
+        }
+        db.prepare(
+          `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+           VALUES (?, ?, ?, ?, 'DUPLICATE', ?, ?, ?)`
+        ).run(
+          ticketId,
+          tteId,
+          coach,
+          mode,
+          `All ${paxCount}/${paxCount} passengers already boarded (last by ${row.checked_in_by} in ${row.checked_in_coach})`,
+          scannedAt,
+          now
+        );
+        const updated = formatRowTicket(
+          db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
+        );
+        return {
+          verdict: 'DUPLICATE',
+          reason: `All ${paxCount}/${paxCount} passengers already checked in (last at Coach ${row.checked_in_coach} by ${row.checked_in_by}).`,
+          ticketId,
+          ticket: updated,
+        };
+      }
+
+      if (boardedCount >= paxCount && recheckConfirmed) {
+        db.prepare(
+          `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+           VALUES (?, ?, ?, ?, 'VALID', ?, ?, ?)`
+        ).run(
+          ticketId,
+          tteId,
+          coach,
+          mode,
+          `Multi-pax shift re-check confirmed by ${tteId} (${coach})`,
+          scannedAt,
+          now
+        );
+        return {
+          verdict: 'VALID',
+          reason: `Shift re-check confirmed for all ${paxCount} passengers.`,
+          ticketId,
+          ticket,
+        };
+      }
+
+      return {
+        verdict: 'VALID',
+        pendingAttendance: true,
+        reason:
+          boardedCount === 0
+            ? `Authentic ${paxCount}-passenger ticket! Mark present passengers below to record boarding attendance.`
+            : `${boardedCount}/${paxCount} passenger(s) already boarded. Tick remaining passengers present in Coach ${coach}.`,
+        ticketId,
+        ticket,
+      };
+    }
+
+    // Step B: TTE submitted specific passengerIndices to mark as boarded
+    const alreadyCheckedRequested = passengerIndices.filter(
+      (idx) => paxCheckins[String(idx)]
+    );
+
+    if (alreadyCheckedRequested.length > 0 && !recheckConfirmed) {
+      const firstIdx = alreadyCheckedRequested[0];
+      const prev = paxCheckins[String(firstIdx)];
+      const paxName = ticket.passengers[firstIdx]?.name || `Pax #${firstIdx + 1}`;
+      if (prev.coach !== coach || prev.tteId !== tteId) {
+        db.prepare(`UPDATE tickets SET state = 'CONFLICT' WHERE id = ?`).run(
+          ticketId
+        );
+      }
+      db.prepare(
+        `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+         VALUES (?, ?, ?, ?, 'DUPLICATE', ?, ?, ?)`
+      ).run(
+        ticketId,
+        tteId,
+        coach,
+        mode,
+        `${paxName} already boarded in Coach ${prev.coach} by ${prev.tteId}`,
+        scannedAt,
+        now
+      );
+      const updated = formatRowTicket(
+        db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
+      );
+      return {
+        verdict: 'DUPLICATE',
+        reason: `Passenger ${paxName} was already checked in at Coach ${prev.coach} by ${prev.tteId} at ${prev.checkedInAt}.`,
+        ticketId,
+        ticket: updated,
+      };
+    }
+
+    for (const idx of passengerIndices) {
+      if (idx >= 0 && idx < paxCount) {
+        paxCheckins[String(idx)] = {
+          checkedInAt: scannedAt,
+          tteId,
+          coach,
+        };
+      }
+    }
+
+    const nextBoardedCount = Object.keys(paxCheckins).length;
+    const nextState = nextBoardedCount >= paxCount ? 'CHECKED_IN' : 'PARTIAL_CHECKIN';
+
+    db.prepare(
+      `UPDATE tickets
+       SET state = ?, pax_checkins_json = ?, checked_in_at = ?, checked_in_by = ?, checked_in_coach = ?
+       WHERE id = ?`
+    ).run(nextState, JSON.stringify(paxCheckins), scannedAt, tteId, coach, ticketId);
+
+    db.prepare(
+      `INSERT INTO scan_events (ticket_id, tte_id, coach, mode, verdict, notes, scanned_at, synced_at)
+       VALUES (?, ?, ?, ?, 'VALID', ?, ?, ?)`
+    ).run(
+      ticketId,
+      tteId,
+      coach,
+      mode,
+      `Boarded ${passengerIndices.length} pax (${nextBoardedCount}/${paxCount} total) in Coach ${coach}`,
+      scannedAt,
+      now
+    );
+
+    const updated = formatRowTicket(
+      db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId)
+    );
+    return {
+      verdict: 'VALID',
+      reason: `Attendance recorded: ${nextBoardedCount}/${paxCount} passenger(s) boarded (Coach ${coach}).`,
+      ticketId,
+      ticket: updated,
     };
   }
 
@@ -639,11 +1143,20 @@ app.get('/api/central/audit', (_req, res) => {
 
   const stats = {
     totalIssued: tickets.length,
-    checkedIn: tickets.filter((t) => t.state === 'CHECKED_IN').length,
+    checkedIn: tickets.filter(
+      (t) => t.state === 'CHECKED_IN' || t.state === 'PARTIAL_CHECKIN'
+    ).length,
     cancelled: tickets.filter((t) => t.state === 'CANCELLED').length,
     conflicts: tickets.filter((t) => t.state === 'CONFLICT').length,
     fraudOrBlockedScans: events.filter((e) =>
-      ['TAMPERED', 'CANCELLED', 'DUPLICATE', 'EXPIRED'].includes(e.verdict)
+      [
+        'TAMPERED',
+        'CANCELLED',
+        'DUPLICATE',
+        'EXPIRED',
+        'WRONG_TRAIN',
+        'WL_DENIED',
+      ].includes(e.verdict)
     ).length,
     offlineSyncedScans: events.filter((e) => e.mode === 'OFFLINE_SYNC').length,
   };

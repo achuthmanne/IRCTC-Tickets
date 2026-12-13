@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowRight,
@@ -9,10 +9,12 @@ import {
   MapPin,
   CalendarRange,
   Check,
+  Archive,
 } from 'lucide-react';
 import Step2RouteTrain from '../components/issue/Step2RouteTrain.jsx';
 import Step3PassengerDetails from '../components/issue/Step3PassengerDetails.jsx';
 import Step4TicketPrint from '../components/issue/Step4TicketPrint.jsx';
+import TicketStoreList from '../components/issue/TicketStoreList.jsx';
 
 const STEPS = [
   { id: 1, label: 'Ticket Type' },
@@ -76,7 +78,20 @@ const PRINT_MODES = [
 const TODAY_ISO = new Date().toISOString().slice(0, 10);
 
 export default function IssuePage() {
-  const [currentStep, setCurrentStep] = useState(1);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const ticketIdFromUrl = searchParams.get('ticketId');
+
+  const [viewMode, setViewMode] = useState(ticketIdFromUrl ? 'book' : 'book');
+  const [viewingTicketId, setViewingTicketId] = useState(ticketIdFromUrl || null);
+  const [currentStep, setCurrentStep] = useState(ticketIdFromUrl ? 4 : 1);
+
+  useEffect(() => {
+    if (ticketIdFromUrl) {
+      setViewingTicketId(ticketIdFromUrl);
+      setViewMode('book');
+      setCurrentStep(4);
+    }
+  }, [ticketIdFromUrl]);
   const [booking, setBooking] = useState({
     ticketType: 'RESERVED',
     quota: 'GN',
@@ -86,7 +101,7 @@ export default function IssuePage() {
     journeyDate: TODAY_ISO,
     trainNumber: '12728',
     travelClass: '3A',
-    bookingStatus: 'CNF',
+    bookingStatus: 'AUTO',
     utsTrainType: 'MAIL_EXP',
     utsJourneyType: 'SINGLE',
     viaStation: 'KZJ',
@@ -151,8 +166,63 @@ export default function IssuePage() {
       {/* Booking Flow Container */}
       <section className="print-container w-full px-6 sm:px-10 lg:px-14 py-10 sm:py-12">
         <div className="print-container max-w-7xl mx-auto space-y-10">
-          {/* Clean 4-Step Progress Bar */}
-          <nav aria-label="Booking progress" className="no-print border-b border-slate-200 pb-6">
+          {/* Mode Switcher: Book New Ticket | Issued Tickets Store */}
+          <div className="no-print flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+            <div className="inline-flex rounded-[5px] border border-slate-300 bg-white p-1 gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (viewingTicketId || currentStep === 4) {
+                    setCurrentStep(1);
+                  }
+                  setViewMode('book');
+                  setViewingTicketId(null);
+                  if (ticketIdFromUrl) setSearchParams({});
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-[4px] text-xs font-semibold transition-colors cursor-pointer ${
+                  viewMode === 'book'
+                    ? 'bg-[#0f4c5c] text-white'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Ticket className="w-3.5 h-3.5" />
+                Book New Ticket
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('store');
+                  if (ticketIdFromUrl) setSearchParams({});
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-[4px] text-xs font-semibold transition-colors cursor-pointer ${
+                  viewMode === 'store'
+                    ? 'bg-[#0f4c5c] text-white'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Archive className="w-3.5 h-3.5" />
+                Ticket Store
+              </button>
+            </div>
+          </div>
+
+          {viewMode === 'store' ? (
+            <TicketStoreList
+              onOpenTicket={(id) => {
+                setViewingTicketId(id);
+                setViewMode('book');
+                setCurrentStep(4);
+              }}
+              onBookNew={() => {
+                setViewingTicketId(null);
+                setViewMode('book');
+                setCurrentStep(1);
+              }}
+            />
+          ) : (
+            <>
+              {/* Clean 4-Step Progress Bar */}
+              <nav aria-label="Booking progress" className="no-print border-b border-slate-200 pb-6">
             <ol className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               {STEPS.map((step) => {
                 const isActive = step.id === currentStep;
@@ -392,9 +462,22 @@ export default function IssuePage() {
           {/* ==================== STEP 4: REAL BACKEND SIGNING & OFFICIAL PRINT ==================== */}
           {currentStep === 4 && (
             <Step4TicketPrint
+              key={viewingTicketId || 'new-ticket'}
               booking={booking}
-              onReset={() => setCurrentStep(1)}
+              existingTicketId={viewingTicketId}
+              onOpenStore={() => {
+                setViewingTicketId(null);
+                setViewMode('store');
+                if (ticketIdFromUrl) setSearchParams({});
+              }}
+              onReset={() => {
+                setViewingTicketId(null);
+                if (ticketIdFromUrl) setSearchParams({});
+                setCurrentStep(1);
+              }}
             />
+          )}
+            </>
           )}
         </div>
       </section>
