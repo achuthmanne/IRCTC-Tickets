@@ -1,0 +1,16 @@
+{
+  "name": "railmudra-server",
+  "version": "1.0.0",
+  "description": "RailMudra Central Railway Security Engine (Ed25519 + SQLite)",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "qrcode": "^1.5.4"
+  }
+}
