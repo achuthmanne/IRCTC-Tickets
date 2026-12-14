@@ -27,6 +27,25 @@ app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
+const sseClients = new Set();
+
+function broadcastManifestUpdate(reason = 'update', payload = {}) {
+  if (sseClients.size === 0) return;
+  const data = JSON.stringify({
+    reason,
+    at: new Date().toISOString(),
+    ...payload,
+  });
+  const chunk = `event: sync\ndata: ${data}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(chunk);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
 const COACH_POOLS = {
   '1A': ['H1', 'HA1'],
   '2A': ['A1', 'A2', 'A3'],
@@ -517,6 +536,10 @@ app.post('/api/tickets/issue', async (req, res) => {
     );
 
     const row = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id);
+    broadcastManifestUpdate('ticket_issued', {
+      ticketId: id,
+      trainNumber: row?.train_number || '',
+    });
     res.status(201).json({
       ticket: formatRowTicket(row),
       qrDataUrl,
@@ -565,6 +588,7 @@ app.post('/api/tickets/revoke', (req, res) => {
   ).run(now, id);
 
   const updated = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id);
+  broadcastManifestUpdate('ticket_revoked', { ticketId: id });
   res.json({ ticket: formatRowTicket(updated) });
 });
 
@@ -689,6 +713,7 @@ app.post('/api/tickets/chart-prepare', (req, res) => {
       return res.status(400).json({ error: 'Ticket is already cancelled' });
     }
     const updated = applyChartPreparation(row, outcome);
+    broadcastManifestUpdate('chart_prepared', { ticketId });
     return res.json({ ticket: updated, updatedCount: 1 });
   }
 
@@ -707,6 +732,9 @@ app.post('/api/tickets/chart-prepare', (req, res) => {
         .all();
 
   const updatedTickets = pendingRows.map((r) => applyChartPreparation(r, outcome));
+  if (updatedTickets.length > 0) {
+    broadcastManifestUpdate('chart_prepared', { trainNumber });
+  }
   return res.json({
     updatedCount: updatedTickets.length,
     tickets: updatedTickets,
@@ -763,6 +791,33 @@ app.get('/api/tte/manifest', (req, res) => {
   });
 });
 
+app.get('/api/tte/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  res.write(
+    `event: connected\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`
+  );
+  sseClients.add(res);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    sseClients.delete(res);
+  });
+});
+
 app.post('/api/trains/delay', (req, res) => {
   const trainNumber = String(req.body?.trainNumber || '').trim();
   const delayMinutes = Math.max(0, Math.min(1440, Number(req.body?.delayMinutes || 0)));
@@ -780,6 +835,7 @@ app.post('/api/trains/delay', (req, res) => {
        updated_at = excluded.updated_at`
   ).run(trainNumber, delayMinutes, reason, now);
 
+  broadcastManifestUpdate('train_delay', { trainNumber, delayMinutes });
   res.json({ ok: true, trainDelays: getTrainDelayMap() });
 });
 
@@ -1459,9 +1515,11 @@ app.post('/api/tickets/verify', (req, res) => {
     const body = req.body || {};
     if (Array.isArray(body.events)) {
       const results = body.events.map((evt) => processSingleVerification(evt));
+      broadcastManifestUpdate('scan_verified', { synced: results.length });
       return res.json({ synced: results.length, results });
     }
     const result = processSingleVerification(body);
+    broadcastManifestUpdate('scan_verified', { ticketId: body?.ticketId || '' });
     res.json(result);
   } catch (err) {
     console.error('Verify error:', err);

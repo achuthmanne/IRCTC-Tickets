@@ -78,6 +78,7 @@ function DetailRow({ label, value, boldValue = true }) {
 export default function TteScannerWorkspace({
   session,
   isOffline,
+  lastSyncedAt,
   onSyncStatusChange,
   onNetworkStateChange,
 }) {
@@ -130,6 +131,9 @@ export default function TteScannerWorkspace({
 
   useEffect(() => {
     getCachedManifestTickets().then(setCachedTickets).catch(() => {});
+  }, [lastSyncedAt]);
+
+  useEffect(() => {
     return () => {
       stopCamera();
     };

@@ -105,7 +105,10 @@ export default function TtePage() {
       setIsOffline(false);
       setSyncing(true);
       const flushed = await flushOutboxToServer(trainNum || 'ALL');
-      const st = await syncManifestFromServer(trainNum || 'ALL');
+      const st =
+        flushed.synced > 0
+          ? await getOfflineStatus()
+          : await syncManifestFromServer(trainNum || 'ALL');
       setStatus(st);
       if (flushed.synced > 0) {
         setSyncNotice(
@@ -138,7 +141,7 @@ export default function TtePage() {
     restore();
   }, [showHhtUi, runAutoSync]);
 
-  // Automatic real-time device connectivity listener & periodic cache sync
+  // Real-time SSE push, connectivity/visibility triggers, and fast fallback cache sync
   useEffect(() => {
     if (!showHhtUi || !session) return undefined;
 
@@ -151,17 +154,33 @@ export default function TtePage() {
       setIsOffline(true);
       setSyncNotice('Network lost — switched to Offline Ed25519 cache automatically.');
     };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        runAutoSync(trainNum, false);
+      }
+    };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let es = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource('/api/tte/stream');
+      es.addEventListener('sync', () => {
+        runAutoSync(trainNum, false);
+      });
+    }
 
     const timer = setInterval(() => {
       runAutoSync(trainNum, false);
-    }, 10000);
+    }, 4000);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      es?.close();
       clearInterval(timer);
     };
   }, [showHhtUi, session, runAutoSync]);
@@ -554,6 +573,7 @@ export default function TtePage() {
               <TteScannerWorkspace
                 session={session}
                 isOffline={isOffline}
+                lastSyncedAt={status?.lastSyncedAt}
                 onSyncStatusChange={refreshStatus}
                 onNetworkStateChange={(offlineNow) => setIsOffline(offlineNow)}
               />
