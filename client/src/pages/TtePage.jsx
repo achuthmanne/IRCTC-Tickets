@@ -71,9 +71,10 @@ export default function TtePage() {
     async function loadLanQr() {
       try {
         setLanError('');
-        const port = window.location.port || '5173';
+        const port = window.location.port || (window.location.protocol === 'https:' ? '443' : '5173');
         const proto = window.location.protocol === 'https:' ? 'https' : 'http';
-        const res = await fetch(`/api/network/info?port=${port}&proto=${proto}`);
+        const origin = encodeURIComponent(window.location.origin);
+        const res = await fetch(`/api/network/info?port=${port}&proto=${proto}&origin=${origin}`);
         if (!res.ok) throw new Error('Could not load LAN QR');
         const data = await res.json();
         if (active) setLanInfo(data);

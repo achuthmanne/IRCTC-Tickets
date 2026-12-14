@@ -1,7 +1,10 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import db from './db.js';
 import {
@@ -14,9 +17,13 @@ import {
   createGuillocheSeed,
 } from './crypto.js';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLIENT_DIST = path.resolve(__dirname, '../../client/dist');
+
 const app = express();
 const PORT = process.env.PORT || 4000;
 
+app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
@@ -246,6 +253,48 @@ app.get('/api/keys/public', (_req, res) => {
 });
 
 app.get('/api/network/info', async (req, res) => {
+  const reqOrigin = String(req.query.origin || '').trim();
+  const renderUrl = String(process.env.RENDER_EXTERNAL_URL || '').trim();
+  const rawPublicBase = renderUrl || reqOrigin;
+
+  if (rawPublicBase) {
+    try {
+      const parsed = new URL(rawPublicBase);
+      const h = parsed.hostname;
+      const isLocalHost =
+        h === 'localhost' ||
+        h === '127.0.0.1' ||
+        /^192\.168\./.test(h) ||
+        /^10\./.test(h) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(h);
+
+      if (!isLocalHost) {
+        const tteUrl = `${parsed.origin}/tte`;
+        const qrDataUrl = await QRCode.toDataURL(tteUrl, {
+          errorCorrectionLevel: 'M',
+          margin: 2,
+          width: 240,
+        });
+        return res.json({
+          primaryIp: parsed.host,
+          tteUrl,
+          qrDataUrl,
+          endpoints: [
+            {
+              iface: 'Cloud HTTPS',
+              ip: parsed.host,
+              tteUrl,
+              qrDataUrl,
+            },
+          ],
+          allIps: [tteUrl],
+        });
+      }
+    } catch {
+      // Fall through to LAN detection if origin parsing fails
+    }
+  }
+
   const nets = os.networkInterfaces();
   const candidates = [];
   for (const [name, list] of Object.entries(nets)) {
@@ -1459,6 +1508,18 @@ app.get('/api/central/audit', (_req, res) => {
     keyInfo: getPublicKeyInfo(),
   });
 });
+
+// Serve built Vite SPA in production (Render single-service deployment)
+const clientIndexHtml = path.join(CLIENT_DIST, 'index.html');
+if (fs.existsSync(clientIndexHtml)) {
+  app.use(express.static(CLIENT_DIST));
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path.startsWith('/api')) {
+      return next();
+    }
+    res.sendFile(clientIndexHtml);
+  });
+}
 
 app.listen(PORT, () => {
   console.log(`TktGuard Security Server running on http://localhost:${PORT}`);

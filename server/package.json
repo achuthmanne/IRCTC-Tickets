@@ -4,6 +4,9 @@
   "description": "RailMudra Central Railway Security Engine (Ed25519 + SQLite)",
   "type": "module",
   "main": "src/index.js",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js"
